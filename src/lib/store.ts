@@ -7,39 +7,48 @@ const CURRENT_USER_KEY = 'edubridge-current-user';
 export function loadState(): AppState {
   const raw = localStorage.getItem(STORAGE_KEY);
   if (!raw) {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(seedState));
     return structuredClone(seedState);
   }
 
   try {
     const state = JSON.parse(raw) as AppState;
-    let stateChanged = false;
-    if (!Array.isArray(state.guideAvailability)) {
-      state.guideAvailability = structuredClone(seedState.guideAvailability);
-      stateChanged = true;
-    }
-    if (!Array.isArray(state.groupInvitations)) {
-      state.groupInvitations = [];
-      stateChanged = true;
-    }
-    const oldDemoStudent = state.users.find((user) => user.id === 'u-student-a' && user.email === 'aisha@college.edu');
-    if (oldDemoStudent) {
-      oldDemoStudent.fullName = 'Divyanshi';
-      oldDemoStudent.email = 'divyanshi@college.edu';
-      stateChanged = true;
-    }
-    for (const demoStudent of seedState.users.filter((user) => ['u-student-d', 'u-student-e'].includes(user.id))) {
-      if (!state.users.some((user) => user.id === demoStudent.id)) {
-        state.users.push(demoStudent);
-        stateChanged = true;
-      }
-    }
-    if (stateChanged) {
+    // Ensure required arrays always exist
+    if (!Array.isArray(state.guideAvailability)) state.guideAvailability = [];
+    if (!Array.isArray(state.groupInvitations)) state.groupInvitations = [];
+    if (!Array.isArray(state.users)) state.users = [];
+    if (!Array.isArray(state.groups)) state.groups = [];
+    if (!Array.isArray(state.bookings)) state.bookings = [];
+    if (!Array.isArray(state.documents)) state.documents = [];
+    if (!Array.isArray(state.papers)) state.papers = [];
+    if (!Array.isArray(state.conferences)) state.conferences = [];
+    if (!Array.isArray(state.tasks)) state.tasks = [];
+    if (!Array.isArray(state.meetingMinutes)) state.meetingMinutes = [];
+    if (!Array.isArray(state.announcements)) state.announcements = [];
+    if (!Array.isArray(state.notifications)) state.notifications = [];
+
+    // Remove any old hardcoded demo users to avoid stale data
+    const oldDemoIds = ['u-admin', 'u-faculty', 'u-student-a', 'u-student-b', 'u-student-c', 'u-student-d', 'u-student-e'];
+    const hasOldDemoUsers = state.users.some((u) => oldDemoIds.includes(u.id));
+    if (hasOldDemoUsers) {
+      // Legacy store: wipe demo records, keep any real Supabase-sourced users
+      state.users = state.users.filter((u) => !oldDemoIds.includes(u.id));
+      state.groups = state.groups.filter((g) => g.id !== 'g-edu-01');
+      state.bookings = state.bookings.filter((b) => !['b-1', 'b-2'].includes(b.id));
+      state.guideAvailability = state.guideAvailability.filter(
+        (a) => !['av-1', 'av-2', 'av-3', 'av-4', 'av-5'].includes(a.id),
+      );
+      state.documents = state.documents.filter((d) => !['d-1', 'd-2'].includes(d.id));
+      state.papers = state.papers.filter((p) => !['p-1', 'p-2'].includes(p.id));
+      state.conferences = state.conferences.filter((c) => !['cf-1', 'cf-2'].includes(c.id));
+      state.tasks = state.tasks.filter((t) => !['t-1', 't-2', 't-3'].includes(t.id));
+      state.meetingMinutes = state.meetingMinutes.filter((m) => m.id !== 'm-1');
+      state.announcements = state.announcements.filter((n) => !['n-1', 'n-2'].includes(n.id));
+      state.notifications = state.notifications.filter((n) => !['nt-1', 'nt-2', 'nt-3'].includes(n.id));
       saveState(state);
     }
+
     return state;
   } catch {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(seedState));
     return structuredClone(seedState);
   }
 }

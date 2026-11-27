@@ -707,13 +707,13 @@ function PageRouter({ user, state, refresh }: { user: User; state: AppState; ref
     return <TasksPage user={user} state={state} refresh={refresh} />;
   }
   if (pathname === '/meetings') {
-    return <MeetingsPage state={state} />;
+    return <MeetingsPage user={user} state={state} />;
   }
   if (pathname === '/notifications') {
     return <NotificationsPage user={user} state={state} />;
   }
   if (pathname === '/announcements') {
-    return <AnnouncementsPage state={state} refresh={refresh} />;
+    return <AnnouncementsPage user={user} state={state} refresh={refresh} />;
   }
   if (pathname === '/groups') {
     return <GroupsPage user={user} state={state} refresh={refresh} />;
@@ -737,36 +737,234 @@ function PageRouter({ user, state, refresh }: { user: User; state: AppState; ref
   return <NotFound />;
 }
 
-function RoleDashboard({ user, state, refresh, group }: { user: User; state: AppState; refresh: () => void; group?: { id: string; name: string; projectTitle: string; abstract: string } }) {
-  const userGroup = state.groups.find((item) => item.memberIds.includes(user.id));
-  const teamTasks = userGroup ? state.tasks.filter((task) => task.groupId === userGroup.id) : state.tasks;
-  const guidedBlocks = {
-    student: [
-      { label: 'Active project', value: group?.projectTitle ?? 'Smart Campus Safety Analytics', icon: FolderKanban },
-      { label: 'Upcoming meetings', value: '3', icon: CalendarDays },
-      { label: 'Open team tasks', value: String(teamTasks.filter((task) => task.status !== 'done').length), icon: ClipboardList },
-      { label: 'Unread updates', value: String(state.notifications.filter((item) => item.userId === user.id && !item.read).length), icon: Bell },
-    ],
-    faculty: [
-      { label: 'Assigned groups', value: String(state.groups.length), icon: Users },
-      { label: 'Pending approvals', value: String(state.bookings.filter((booking) => booking.status === 'pending').length), icon: ShieldCheck },
-      { label: 'This week', value: '6 reviews', icon: FileText },
-      { label: 'Overdue', value: '2 milestones', icon: Clock3 },
-    ],
-    admin: [
-      { label: 'Departments', value: '6', icon: GraduationCap },
-      { label: 'Approved groups', value: String(state.groups.length), icon: Users },
-      { label: 'Institutional alerts', value: '3', icon: ShieldAlert },
-      { label: 'Semester progress', value: '84%', icon: Target },
-    ],
-  };
+function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh: () => void; group?: any }) {
+  const [loading, setLoading] = useState(true);
 
-  const cards = guidedBlocks[user.role as keyof typeof guidedBlocks] ?? guidedBlocks.student;
+  // Student stats
+  const [activeProjects, setActiveProjects] = useState(0);
+  const [upcomingMeetings, setUpcomingMeetings] = useState(0);
+  const [unreadUpdates, setUnreadUpdates] = useState(0);
+  const [openTasks, setOpenTasks] = useState(0);
+  const [myTasks, setMyTasks] = useState<any[]>([]);
+  const [myGroup, setMyGroup] = useState<any>(null);
+  const [groupMembers, setGroupMembers] = useState<any[]>([]);
+  const [guideName, setGuideName] = useState('');
+
+  // Faculty stats
+  const [assignedGroups, setAssignedGroups] = useState(0);
+  const [pendingApprovals, setPendingApprovals] = useState(0);
+  const [weeklyReviews, setWeeklyReviews] = useState(0);
+  const [overdueMilestones, setOverdueMilestones] = useState(0);
+
+  useEffect(() => {
+    if (!supabase) { setLoading(false); return; }
+
+    const fetchData = async () => {
+      setLoading(true);
+      try {
+        if (user.role === 'student') {
+          // 1. Find group membership
+          const { data: membership } = await supabase
+            .from('group_members')
+            .select('group_id')
+            .eq('user_id', user.id)
+            .eq('membership_role', 'student')
+            .maybeSingle();
+
+          if (membership?.group_id) {
+            setActiveProjects(1);
+
+            // Load group info
+            const { data: grpData } = await supabase
+              .from('edi_groups')
+              .select('*')
+              .eq('id', membership.group_id)
+              .single();
+            setMyGroup(grpData ?? null);
+
+            // Load members
+            const { data: memberRows } = await supabase
+              .from('group_members')
+              .select('user_id, membership_role')
+              .eq('group_id', membership.group_id);
+            const memberIds = (memberRows ?? []).map((r: any) => r.user_id);
+            if (memberIds.length) {
+              const { data: profileRows } = await supabase
+                .from('profiles')
+                .select('id, full_name, role')
+                .in('id', memberIds);
+              setGroupMembers(profileRows ?? []);
+              const guide = (profileRows ?? []).find((p: any) => p.role === 'faculty');
+              setGuideName(guide?.full_name ?? '');
+            }
+
+            // Open tasks for this group
+            const { data: taskRows } = await supabase
+              .from('tasks')
+              .select('id, title, due_date, status, priority, milestone, assignee_id')
+              .eq('group_id', membership.group_id)
+              .neq('status', 'done');
+            setOpenTasks((taskRows ?? []).length);
+            setMyTasks((taskRows ?? []).slice(0, 4));
+          } else {
+            setActiveProjects(0);
+            setMyGroup(null);
+            setGroupMembers([]);
+            setMyTasks([]);
+            setOpenTasks(0);
+          }
+
+          // Upcoming meetings (bookings confirmed/pending, date >= today)
+          const today = new Date().toISOString().slice(0, 10);
+          const { data: meetingRows } = await supabase
+            .from('bookings')
+            .select('id')
+            .eq('student_id', user.id)
+            .in('status', ['confirmed', 'pending'])
+            .gte('date', today);
+          setUpcomingMeetings((meetingRows ?? []).length);
+
+          // Unread announcements (treat all announcements as "unread" placeholder)
+          const { count: annoCount } = await supabase
+            .from('announcements')
+            .select('id', { count: 'exact', head: true });
+          setUnreadUpdates(annoCount ?? 0);
+
+        } else if (user.role === 'faculty') {
+          // Groups guided by this faculty
+          const { data: guidedMemberships } = await supabase
+            .from('group_members')
+            .select('group_id')
+            .eq('user_id', user.id)
+            .eq('membership_role', 'faculty');
+          const groupIds = (guidedMemberships ?? []).map((r: any) => r.group_id);
+          setAssignedGroups(groupIds.length);
+
+          // Pending booking approvals
+          const { data: pendingRows } = await supabase
+            .from('bookings')
+            .select('id')
+            .eq('guide_id', user.id)
+            .eq('status', 'pending');
+          setPendingApprovals((pendingRows ?? []).length);
+
+          // Reviews this week (confirmed bookings this week)
+          const weekStart = new Date();
+          weekStart.setDate(weekStart.getDate() - weekStart.getDay());
+          const weekEnd = new Date(weekStart);
+          weekEnd.setDate(weekStart.getDate() + 6);
+          const { data: weeklyRows } = await supabase
+            .from('bookings')
+            .select('id')
+            .eq('guide_id', user.id)
+            .eq('status', 'confirmed')
+            .gte('date', weekStart.toISOString().slice(0, 10))
+            .lte('date', weekEnd.toISOString().slice(0, 10));
+          setWeeklyReviews((weeklyRows ?? []).length);
+
+          // Overdue tasks (past due_date, not done) across guided groups
+          if (groupIds.length) {
+            const todayStr = new Date().toISOString().slice(0, 10);
+            const { data: overdueRows } = await supabase
+              .from('tasks')
+              .select('id')
+              .in('group_id', groupIds)
+              .neq('status', 'done')
+              .lt('due_date', todayStr);
+            setOverdueMilestones((overdueRows ?? []).length);
+          } else {
+            setOverdueMilestones(0);
+          }
+        }
+      } catch (err) {
+        console.error('RoleDashboard fetch error:', err);
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    fetchData();
+  }, [user.id, user.role]);
+
+  // Loading skeleton
+  if (loading) {
+    return (
+      <div className="space-y-8">
+        <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+          {[1, 2, 3, 4].map((n) => (
+            <div key={n} className="rounded-3xl border border-slate-800 bg-slate-900/80 p-5 animate-pulse">
+              <div className="mb-5 h-4 w-24 rounded bg-slate-700" />
+              <div className="h-8 w-16 rounded bg-slate-700" />
+            </div>
+          ))}
+        </section>
+        <div className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6 animate-pulse h-48" />
+      </div>
+    );
+  }
+
+  // ── Admin dashboard ──────────────────────────────────────────────
+  if (user.role === 'admin') {
+    return (
+      <div className="space-y-8">
+        <div className="rounded-3xl border border-slate-800 bg-slate-900/80 p-8 text-center">
+          <ShieldAlert className="mx-auto mb-4 h-12 w-12 text-sky-400" />
+          <h3 className="text-2xl font-bold text-white">Administrator Dashboard</h3>
+          <p className="mt-2 text-slate-400">Use the sidebar to manage faculty, groups, and institutional settings.</p>
+        </div>
+      </div>
+    );
+  }
+
+  // ── Faculty dashboard ────────────────────────────────────────────
+  if (user.role === 'faculty') {
+    const facultyCards = [
+      { label: 'Assigned groups', value: String(assignedGroups), icon: Users },
+      { label: 'Pending approvals', value: String(pendingApprovals), icon: ShieldCheck },
+      { label: 'Reviews this week', value: String(weeklyReviews), icon: FileText },
+      { label: 'Overdue milestones', value: String(overdueMilestones), icon: Clock3 },
+    ];
+    return (
+      <div className="space-y-8">
+        <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+          {facultyCards.map(({ label, value, icon: Icon }) => (
+            <div key={label} className="rounded-3xl border border-slate-800 bg-slate-900/80 p-5">
+              <div className="mb-5 flex items-center justify-between">
+                <span className="text-sm text-slate-400">{label}</span>
+                <span className="rounded-xl bg-sky-500/10 p-2 text-sky-300"><Icon className="h-4 w-4" /></span>
+              </div>
+              <div className="text-3xl font-bold text-white">{value}</div>
+            </div>
+          ))}
+        </section>
+        {assignedGroups === 0 ? (
+          <div className="rounded-3xl border border-slate-800 bg-slate-900/80 p-8 text-center">
+            <Users className="mx-auto mb-4 h-10 w-10 text-slate-500" />
+            <h3 className="text-lg font-semibold text-white">No groups assigned yet</h3>
+            <p className="mt-2 text-sm text-slate-400">Students will invite you as their project guide. You'll see your groups here once you accept an invitation.</p>
+          </div>
+        ) : (
+          <div className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
+            <h3 className="text-xl font-bold text-white mb-4">Your Groups</h3>
+            <p className="text-slate-400 text-sm">Navigate to <span className="text-sky-300">Groups</span> in the sidebar to manage your assigned student groups.</p>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ── Student dashboard ────────────────────────────────────────────
+  const studentCards = [
+    { label: 'Active projects', value: String(activeProjects), icon: FolderKanban },
+    { label: 'Upcoming meetings', value: String(upcomingMeetings), icon: CalendarDays },
+    { label: 'Unread updates', value: String(unreadUpdates), icon: Bell },
+    { label: 'Open team tasks', value: String(openTasks), icon: ClipboardList },
+  ];
 
   return (
     <div className="space-y-8">
       <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-        {cards.map(({ label, value, icon: Icon }) => (
+        {studentCards.map(({ label, value, icon: Icon }) => (
           <div key={label} className="rounded-3xl border border-slate-800 bg-slate-900/80 p-5">
             <div className="mb-5 flex items-center justify-between">
               <span className="text-sm text-slate-400">{label}</span>
@@ -778,42 +976,71 @@ function RoleDashboard({ user, state, refresh, group }: { user: User; state: App
       </section>
 
       <section className="grid gap-6 xl:grid-cols-[1.2fr_0.8fr]">
+        {/* Task pipeline */}
         <div className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
           <div className="mb-5 flex items-center justify-between">
             <h3 className="text-xl font-bold text-white">Project pipeline</h3>
             <button onClick={refresh} className="rounded-full border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:border-sky-500 hover:text-sky-300">Refresh</button>
           </div>
-          <div className="space-y-4">
-            {teamTasks.slice(0, 4).map((task) => (
-              <div key={task.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
-                <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <p className="font-semibold text-white">{task.title}</p>
-                    <p className="text-sm text-slate-400">Milestone: {task.milestone} · {state.users.find((member) => member.id === task.assigneeId)?.fullName ?? 'Unassigned'}</p>
+          {myTasks.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-10 text-center">
+              <ClipboardList className="mb-3 h-8 w-8 text-slate-600" />
+              <p className="text-slate-400 text-sm">No open tasks yet.</p>
+              <p className="text-slate-500 text-xs mt-1">Tasks assigned to your group will appear here.</p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {myTasks.map((task: any) => (
+                <div key={task.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <p className="font-semibold text-white">{task.title}</p>
+                      <p className="text-sm text-slate-400">Milestone: {task.milestone ?? '—'}</p>
+                    </div>
+                    <span className="rounded-full bg-sky-500/10 px-2 py-1 text-[10px] uppercase tracking-[0.2em] text-sky-300">{task.priority}</span>
                   </div>
-                  <span className="rounded-full bg-sky-500/10 px-2 py-1 text-[10px] uppercase tracking-[0.2em] text-sky-300">{task.priority}</span>
+                  <div className="mt-4 flex items-center justify-between text-xs text-slate-400">
+                    <span>{task.due_date ?? '—'}</span>
+                    <span className="rounded-full border border-slate-700 px-2 py-1">{task.status}</span>
+                  </div>
                 </div>
-                <div className="mt-4 flex items-center justify-between text-xs text-slate-400">
-                  <span>{task.dueDate}</span>
-                  <span className="rounded-full border border-slate-700 px-2 py-1">{task.status}</span>
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
 
+        {/* Active group */}
         <div className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
           <h3 className="mb-5 text-xl font-bold text-white">Active group</h3>
-          <div className="rounded-2xl border border-sky-500/30 bg-sky-500/5 p-4">
-            <p className="text-sm uppercase tracking-[0.2em] text-sky-300">{group?.name ?? 'Team Atlas'}</p>
-            <h4 className="mt-2 text-2xl font-bold text-white">{group?.projectTitle ?? 'Smart Campus Safety Analytics'}</h4>
-            <p className="mt-3 text-sm text-slate-300">{group?.abstract ?? 'AI-assisted campus monitoring and event-risk management platform for early incident response.'}</p>
-          </div>
-          <div className="mt-5 space-y-3 text-sm text-slate-300">
-            <div className="flex items-center justify-between rounded-xl border border-slate-800 px-3 py-2"><span>Assigned guide</span><span className="font-medium text-white">Dr. Ananya Sharma</span></div>
-            <div className="flex items-center justify-between rounded-xl border border-slate-800 px-3 py-2"><span>Group members</span><span className="font-medium text-white">3</span></div>
-            <div className="flex items-center justify-between rounded-xl border border-slate-800 px-3 py-2"><span>Semester</span><span className="font-medium text-white">2026-27 Sem 2</span></div>
-          </div>
+          {!myGroup ? (
+            <div className="flex flex-col items-center justify-center py-10 text-center">
+              <Users className="mb-3 h-8 w-8 text-slate-600" />
+              <p className="text-slate-400 text-sm">You're not in a group yet.</p>
+              <p className="text-slate-500 text-xs mt-1">Create or join a group from the Groups section.</p>
+            </div>
+          ) : (
+            <>
+              <div className="rounded-2xl border border-sky-500/30 bg-sky-500/5 p-4">
+                <p className="text-sm uppercase tracking-[0.2em] text-sky-300">{myGroup.name}</p>
+                <h4 className="mt-2 text-xl font-bold text-white">{myGroup.project_title ?? myGroup.projectTitle ?? '—'}</h4>
+                <p className="mt-3 text-sm text-slate-300">{myGroup.abstract ?? ''}</p>
+              </div>
+              <div className="mt-5 space-y-3 text-sm text-slate-300">
+                <div className="flex items-center justify-between rounded-xl border border-slate-800 px-3 py-2">
+                  <span>Assigned guide</span>
+                  <span className="font-medium text-white">{guideName || 'Not assigned'}</span>
+                </div>
+                <div className="flex items-center justify-between rounded-xl border border-slate-800 px-3 py-2">
+                  <span>Group members</span>
+                  <span className="font-medium text-white">{groupMembers.filter((m: any) => m.role === 'student').length}</span>
+                </div>
+                <div className="flex items-center justify-between rounded-xl border border-slate-800 px-3 py-2">
+                  <span>Semester</span>
+                  <span className="font-medium text-white">{myGroup.semester ?? '—'}</span>
+                </div>
+              </div>
+            </>
+          )}
         </div>
       </section>
     </div>
@@ -1547,34 +1774,80 @@ function TasksPage({ user, state, refresh }: { user: User; state: AppState; refr
   );
 }
 
-function MeetingsPage({ state }: { state: AppState }) {
+function MeetingsPage({ user }: { user: User; state: AppState }) {
+  const [bookings, setBookings] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (!supabase) { setLoading(false); return; }
+    const fetchBookings = async () => {
+      setLoading(true);
+      try {
+        const col = user.role === 'faculty' ? 'guide_id' : 'student_id';
+        const { data } = await supabase
+          .from('bookings')
+          .select('*')
+          .eq(col, user.id)
+          .order('date', { ascending: false });
+        setBookings(data ?? []);
+      } catch (err) {
+        console.error('MeetingsPage fetch error:', err);
+      } finally {
+        setLoading(false);
+      }
+    };
+    fetchBookings();
+  }, [user.id, user.role]);
+
+  const statusBadge = (status: string) => {
+    const colors: Record<string, string> = {
+      confirmed: 'bg-emerald-500/10 text-emerald-300',
+      pending: 'bg-amber-500/10 text-amber-300',
+      cancelled: 'bg-red-500/10 text-red-300',
+      reschedule_requested: 'bg-sky-500/10 text-sky-300',
+    };
+    return colors[status] ?? 'bg-slate-700 text-slate-300';
+  };
+
   return (
     <div className="space-y-8">
       <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
         <div className="mb-5 flex items-center justify-between">
           <div>
-            <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Minutes</p>
+            <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Meetings</p>
             <h3 className="mt-2 text-2xl font-bold text-white">Meeting history</h3>
           </div>
-          <div className="rounded-full border border-slate-700 px-3 py-1 text-xs text-slate-300">Searchable</div>
+          <span className="rounded-full border border-slate-700 px-3 py-1 text-xs text-slate-300">{bookings.length} total</span>
         </div>
 
-        <div className="space-y-4">
-          {state.meetingMinutes.map((minute) => (
-            <div key={minute.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-lg font-semibold text-white">{minute.title}</p>
-                <span className="text-sm text-slate-400">{minute.date}</span>
+        {loading ? (
+          <div className="space-y-3">
+            {[1, 2].map((n) => (
+              <div key={n} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4 animate-pulse h-20" />
+            ))}
+          </div>
+        ) : bookings.length === 0 ? (
+          <div className="flex flex-col items-center justify-center py-12 text-center">
+            <CalendarDays className="mb-3 h-10 w-10 text-slate-600" />
+            <p className="text-slate-400">No meetings yet.</p>
+            <p className="mt-1 text-xs text-slate-500">Your meeting requests and history will appear here.</p>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {bookings.map((b: any) => (
+              <div key={b.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="font-semibold text-white">{b.purpose ?? 'Meeting'}</p>
+                    <p className="mt-1 text-sm text-slate-400">{b.date} · {b.start}–{b.end}</p>
+                    {b.agenda && <p className="mt-2 text-sm text-slate-300">{b.agenda}</p>}
+                  </div>
+                  <span className={`shrink-0 rounded-full px-2 py-1 text-[10px] uppercase tracking-[0.15em] ${statusBadge(b.status)}`}>{b.status?.replace(/_/g, ' ')}</span>
+                </div>
               </div>
-              <p className="mt-2 text-sm text-slate-300">{minute.summary}</p>
-              <div className="mt-4 flex flex-wrap gap-2">
-                {minute.actionItems.map((item) => (
-                  <span key={item} className="rounded-full border border-slate-700 px-2 py-1 text-xs text-slate-300">{item}</span>
-                ))}
-              </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </section>
     </div>
   );
@@ -1615,39 +1888,97 @@ function NotificationsPage({ user, state }: { user: User; state: AppState }) {
   );
 }
 
-function AnnouncementsPage({ state, refresh }: { state: AppState; refresh: () => void }) {
+function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; refresh: () => void }) {
+  const [announcements, setAnnouncements] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
   const [body, setBody] = useState('');
+  const [posting, setPosting] = useState(false);
+  const [postError, setPostError] = useState('');
 
-  const submit = (event: React.FormEvent) => {
+  const fetchAnnouncements = async () => {
+    if (!supabase) { setLoading(false); return; }
+    setLoading(true);
+    try {
+      const { data } = await supabase
+        .from('announcements')
+        .select('*')
+        .order('created_at', { ascending: false });
+      setAnnouncements(data ?? []);
+    } catch (err) {
+      console.error('AnnouncementsPage fetch error:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { fetchAnnouncements(); }, []);
+
+  const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!body.trim()) return;
-    createAnnouncement(body.trim());
-    refresh();
-    setBody('');
+    setPosting(true);
+    setPostError('');
+    try {
+      if (supabase) {
+        const { error: insertErr } = await supabase.from('announcements').insert({
+          title: body.trim().slice(0, 80),
+          body: body.trim(),
+          created_by: user.id,
+        });
+        if (insertErr) throw insertErr;
+      } else {
+        createAnnouncement(body.trim());
+        refresh();
+      }
+      setBody('');
+      await fetchAnnouncements();
+    } catch (err: any) {
+      setPostError(err.message ?? 'Failed to publish.');
+    } finally {
+      setPosting(false);
+    }
   };
 
   return (
     <div className="space-y-8">
       <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-        <h3 className="text-xl font-bold text-white">Announcements</h3>
-        <div className="mt-5 space-y-4">
-          {state.announcements.map((announcement) => (
-            <div key={announcement.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
-              <p className="text-lg font-semibold text-white">{announcement.title}</p>
-              <p className="mt-2 text-sm text-slate-300">{announcement.body}</p>
-              <p className="mt-3 text-xs text-slate-400">{announcement.createdAt}</p>
-            </div>
-          ))}
+        <div className="mb-5 flex items-center justify-between">
+          <h3 className="text-xl font-bold text-white">Announcements</h3>
+          <span className="rounded-full border border-slate-700 px-3 py-1 text-xs text-slate-300">{announcements.length} total</span>
         </div>
+        {loading ? (
+          <div className="space-y-3">
+            {[1, 2].map((n) => <div key={n} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4 animate-pulse h-20" />)}
+          </div>
+        ) : announcements.length === 0 ? (
+          <div className="flex flex-col items-center justify-center py-12 text-center">
+            <Bell className="mb-3 h-10 w-10 text-slate-600" />
+            <p className="text-slate-400">No announcements yet.</p>
+            <p className="mt-1 text-xs text-slate-500">Faculty can publish announcements for their groups here.</p>
+          </div>
+        ) : (
+          <div className="mt-5 space-y-4">
+            {announcements.map((announcement: any) => (
+              <div key={announcement.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+                <p className="text-lg font-semibold text-white">{announcement.title}</p>
+                <p className="mt-2 text-sm text-slate-300">{announcement.body}</p>
+                <p className="mt-3 text-xs text-slate-400">{announcement.created_at ? new Date(announcement.created_at).toLocaleString() : ''}</p>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
-      <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-        <h3 className="text-xl font-bold text-white">Publish announcement</h3>
-        <form onSubmit={submit} className="mt-5 space-y-4">
-          <textarea value={body} onChange={(event) => setBody(event.target.value)} rows={4} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" placeholder="Share institutional guidance, review reminders, or policy updates." />
-          <button type="submit" className="rounded-xl bg-sky-500 px-4 py-3 font-semibold text-slate-950 hover:bg-sky-400">Publish</button>
-        </form>
-      </section>
+      {(user.role === 'faculty' || user.role === 'admin') && (
+        <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
+          <h3 className="text-xl font-bold text-white">Publish announcement</h3>
+          <form onSubmit={submit} className="mt-5 space-y-4">
+            <textarea value={body} onChange={(event) => setBody(event.target.value)} rows={4} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" placeholder="Share institutional guidance, review reminders, or policy updates." />
+            {postError && <p className="text-sm text-red-400">{postError}</p>}
+            <button type="submit" disabled={posting} className="rounded-xl bg-sky-500 px-4 py-3 font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50">{posting ? 'Publishing…' : 'Publish'}</button>
+          </form>
+        </section>
+      )}
     </div>
   );
 }
