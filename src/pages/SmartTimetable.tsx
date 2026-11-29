@@ -305,21 +305,11 @@ export default function SmartTimetable({ userId, role }: SmartTimetableProps) {
       </div>
 
       {/* Upload */}
-      <div className="rounded-3xl border border-slate-200 bg-white p-6">
-        <h2 className="text-xl font-semibold text-slate-900">
-          Upload Your Timetable
-        </h2>
-
-        <p className="mt-2 text-slate-500">
-          Upload your PDF timetable to identify your free periods.
-        </p>
-
-        <div className="mt-6">
+      <div>
         <TimetableUpload
             userId={userId}
             onUploaded={handleUpload}
           />
-        </div>
       </div>
 
       <div className="rounded-2xl border border-slate-200 bg-white p-5 text-sm text-slate-700">

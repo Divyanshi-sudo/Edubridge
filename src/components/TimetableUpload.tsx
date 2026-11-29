@@ -97,10 +97,6 @@ export default function TimetableUpload({
             📅
           </div>
 
-          <p className="font-medium text-white">
-            Upload your timetable
-          </p>
-
           <p className="mt-2 text-sm text-slate-400">
             Click to browse your files
           </p>

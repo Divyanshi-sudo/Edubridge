@@ -563,8 +563,7 @@ function DashboardShell({
         if (user.role === 'faculty') {
         return [
             { label: 'Dashboard', path: '/dashboard', icon: LayoutDashboard },
-            { label: 'Availability', path: '/bookings', icon: CalendarDays },
-            { label: 'Timetable sync', path: '/smart-timetable', icon: CalendarDays },
+            { label: 'Timetable / Availability', path: '/smart-timetable', icon: CalendarDays },
             { label: 'Groups', path: '/groups', icon: Users },
             { label: 'Documents', path: '/documents', icon: FileText },
             { label: 'Research', path: '/research', icon: BookOpen },
