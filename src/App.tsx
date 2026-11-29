@@ -60,7 +60,6 @@ import {
   createGroupInvitation,
   createTaskDeadlineReminders,
   loadState,
-  markNotificationsRead,
   respondToGroupInvitation,
   saveState,
 } from './lib/store';
@@ -542,6 +541,48 @@ function DashboardShell({
 }) {
   const navigate = useNavigate();
   const { pathname } = useLocation();
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+
+    const loadUnreadNotifications = async () => {
+      const { count, error } = await supabase
+        .from('notifications')
+        .select('*', { count: 'exact', head: true })
+        .eq('user_id', user.id)
+        .eq('is_read', false);
+
+      if (error) {
+        console.error('Could not load unread notifications:', error.message);
+        return;
+      }
+
+      if (active) setUnreadNotifications(count ?? 0);
+    };
+
+    void loadUnreadNotifications();
+
+    const channel = supabase
+      .channel(`notifications-bell-${user.id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'notifications',
+          filter: `user_id=eq.${user.id}`,
+        },
+        () => { void loadUnreadNotifications(); }
+      )
+      .subscribe();
+
+    return () => {
+      active = false;
+      void supabase.removeChannel(channel);
+    };
+  }, [user.id]);
+
 
     const navItems = useMemo(() => {
     if (user.role === 'student') {
@@ -588,7 +629,6 @@ function DashboardShell({
   }, [user.role]);
 
   const currentGroup = state.groups[0];
-  const unreadNotifications = state.notifications.filter((item) => item.userId === user.id && !item.read).length;
 
   const handleNav = (path: string) => {
     navigate(path);
@@ -1318,6 +1358,9 @@ function DocumentsPage({ user }: { user: User; state: AppState; refresh: () => v
 function TasksPage({ user }: { user: User; state: AppState; refresh: () => void }) {
   const [groups, setGroups] = useState<any[]>([]);
   const [groupId, setGroupId] = useState('');
+  const [students, setStudents] = useState<any[]>([]);
+  const [assignmentType, setAssignmentType] = useState<'group' | 'individual'>('group');
+  const [assigneeId, setAssigneeId] = useState('');
   const [tasks, setTasks] = useState<any[]>([]);
   const [form, setForm] = useState({ title: '', description: '', dueDate: '', priority: 'medium' });
   const [loading, setLoading] = useState(true);
@@ -1326,66 +1369,184 @@ function TasksPage({ user }: { user: User; state: AppState; refresh: () => void 
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  const loadGroupsAndTasks = async (selectedId?: string) => {
-    setLoading(true);
-    setError('');
-    try {
-      const { data: memberships, error: membershipError } = await supabase
-        .from('group_members').select('group_id').eq('user_id', user.id).eq('membership_role', user.role === 'faculty' ? 'guide' : 'student');
-      if (membershipError) throw membershipError;
-      const ids = [...new Set((memberships ?? []).map((membership) => membership.group_id))];
-      const { data: groupRows, error: groupError } = ids.length
-        ? await supabase.from('edi_groups').select('id, name').in('id', ids).order('created_at', { ascending: false })
-        : { data: [], error: null };
-      if (groupError) throw groupError;
-      const nextGroups = groupRows ?? [];
-      setGroups(nextGroups);
-      const activeGroupId = selectedId && ids.includes(selectedId) ? selectedId : nextGroups[0]?.id || '';
-      setGroupId(activeGroupId);
-      if (!activeGroupId) { setTasks([]); return; }
-      const { data: taskRows, error: taskError } = await supabase
-        .from('tasks')
-        .select('id, title, description, due_date, status, priority, created_at, completed_at, completed_by')
-        .eq('group_id', activeGroupId)
-        .order('due_date', { ascending: true });
-      if (taskError) throw taskError;
-      setTasks(taskRows ?? []);
-      if (createTaskDeadlineReminders(user.id, taskRows ?? [])) window.dispatchEvent(new Event('edubridge-notifications-updated'));
-    } catch (loadError) {
-      console.error('Could not load group tasks:', loadError);
-      setError(loadError instanceof Error ? loadError.message : 'Could not load group tasks.');
-    } finally {
-      setLoading(false);
+  
+const loadGroupsAndTasks = async (selectedId?: string) => {
+  setLoading(true);
+  setError('');
+
+  try {
+    const { data: memberships, error: membershipError } = await supabase
+      .from('group_members')
+      .select('group_id')
+      .eq('user_id', user.id)
+      .eq('membership_role', user.role === 'faculty' ? 'guide' : 'student');
+
+    if (membershipError) throw membershipError;
+
+    const ids = [...new Set((memberships ?? []).map((membership) => membership.group_id))];
+
+    const { data: groupRows, error: groupError } = ids.length
+      ? await supabase
+          .from('edi_groups')
+          .select('id, name')
+          .in('id', ids)
+          .order('created_at', { ascending: false })
+      : { data: [], error: null };
+
+    if (groupError) throw groupError;
+
+    const nextGroups = groupRows ?? [];
+    setGroups(nextGroups);
+
+    const activeGroupId =
+      selectedId && ids.includes(selectedId)
+        ? selectedId
+        : nextGroups[0]?.id || '';
+
+    setGroupId(activeGroupId);
+    const { data: studentRows, error: studentError } = await supabase
+  .from('group_members')
+  .select('user_id, profiles(id, full_name)')
+  .eq('group_id', activeGroupId)
+  .eq('membership_role', 'student');
+
+  if (studentError) throw studentError;
+
+  setStudents(
+    (studentRows ?? []).map((row: any) => ({
+      id: row.user_id,
+      full_name: row.profiles?.full_name || 'Unknown student',
+    }))
+  );
+
+    if (!activeGroupId) {
+      setTasks([]);
+      return;
     }
-  };
+
+    const { data: taskRows, error: taskError } = await supabase
+      .from('tasks')
+      .select('id, title, description, due_date, status, priority, created_at, completed_at, completed_by, created_by, assignee_id')
+      .eq('group_id', activeGroupId)
+      .order('due_date', { ascending: true });
+
+    if (taskError) throw taskError;
+
+    
+    const taskIds = (taskRows ?? []).map((task) => task.id);
+
+    let submissionRows: any[] = [];
+    let studentProfiles: any[] = [];
+
+    if (taskIds.length > 0) {
+      const { data, error: submissionError } = await supabase
+        .from('task_submissions')
+        .select('id, task_id, student_id, status, submitted_at, updated_at')
+        .in('task_id', taskIds);
+
+      if (submissionError) throw submissionError;
+
+      submissionRows = data ?? [];
+
+      const studentIds = [
+        ...new Set(submissionRows.map((submission) => submission.student_id)),
+      ];
+
+      if (studentIds.length > 0) {
+        const { data: profiles, error: profileError } = await supabase
+          .from('profiles')
+          .select('id, full_name')
+          .in('id', studentIds);
+
+        if (profileError) throw profileError;
+
+        studentProfiles = profiles ?? [];
+      }
+    }
+
+    const tasksWithSubmissions = (taskRows ?? []).map((task) => ({
+      ...task,
+      submissions: submissionRows
+        .filter((submission) => submission.task_id === task.id)
+        .map((submission) => ({
+          ...submission,
+          student_name:
+            studentProfiles.find(
+              (profile) => profile.id === submission.student_id
+            )?.full_name || 'Unknown student',
+        })),
+    }));
+
+    setTasks(
+      user.role === 'student'
+        ? tasksWithSubmissions.filter(
+            (task) => !task.assignee_id || task.assignee_id === user.id
+          )
+        : tasksWithSubmissions
+    );
+
+
+    if (createTaskDeadlineReminders(user.id, taskRows ?? [])) {
+      window.dispatchEvent(new Event('edubridge-notifications-updated'));
+    }
+  } catch (loadError) {
+    console.error('Could not load group tasks:', loadError);
+    setError(
+      loadError instanceof Error
+        ? loadError.message
+        : 'Could not load group tasks.'
+    );
+  } finally {
+    setLoading(false);
+  }
+};
+
 
   useEffect(() => { void loadGroupsAndTasks(); }, [user.id]);
 
+  
   const markTaskCompleted = async (taskId: string) => {
     setCompletingTaskId(taskId);
     setError('');
     setNotice('');
+
     try {
-      const { error: updateError } = await supabase.from('tasks')
-        .update({ status: 'done', completed_at: new Date().toISOString(), completed_by: user.id })
-        .eq('id', taskId)
-        .eq('group_id', groupId);
+      const { error: updateError } = await supabase
+        .from('task_submissions')
+        .update({
+          status: 'submitted',
+          submitted_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('task_id', taskId)
+        .eq('student_id', user.id);
+
       if (updateError) throw updateError;
-      setNotice('Task marked as completed for your group.');
+
+      setNotice('Your task has been marked as submitted.');
       await loadGroupsAndTasks(groupId);
     } catch (updateError) {
-      console.error('Could not complete group task:', updateError);
-      setError(updateError instanceof Error ? updateError.message : 'Could not mark this task as completed.');
+      console.error('Could not submit task:', updateError);
+      setError(
+        updateError instanceof Error
+          ? updateError.message
+          : 'Could not submit this task.'
+      );
     } finally {
       setCompletingTaskId('');
     }
   };
+
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!groupId) { setError('Join a project group before adding a group task.'); return; }
     setSaving(true); setError(''); setNotice('');
     try {
+      if (assignmentType === 'individual' && !assigneeId) {
+        throw new Error('Please select a student for this individual task.');
+      }
+
       const { error: insertError } = await supabase.from('tasks').insert({
         group_id: groupId,
         title: form.title.trim(),
@@ -1393,9 +1554,12 @@ function TasksPage({ user }: { user: User; state: AppState; refresh: () => void 
         due_date: form.dueDate || null,
         priority: form.priority,
         status: 'todo',
+        assignee_id: assignmentType === 'individual' ? assigneeId : null,
       });
       if (insertError) throw insertError;
       setForm({ title: '', description: '', dueDate: '', priority: 'medium' });
+      setAssignmentType('group');
+      setAssigneeId('');
       setNotice('Group task added.');
       await loadGroupsAndTasks(groupId);
     } catch (saveError) {
@@ -1411,7 +1575,7 @@ function TasksPage({ user }: { user: User; state: AppState; refresh: () => void 
     <div className="space-y-8">
       <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div><h3 className="text-xl font-bold text-white">Group task board</h3><p className="mt-1 text-sm text-slate-400">Tasks are shared by everyone in the project group.</p></div>
+          <div><h3 className="text-xl font-bold text-white">Group task board</h3><p className="mt-1 text-sm text-slate-400">View group tasks and tasks assigned to individual students.</p></div>
           {groups.length > 1 ? <select value={groupId} onChange={(event) => void loadGroupsAndTasks(event.target.value)} className="rounded-xl border border-slate-700 bg-slate-950 px-4 py-2 text-white">{groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}</select> : groups[0] ? <span className="text-sm text-slate-300">{groups[0].name}</span> : null}
         </div>
         {error ? <p role="alert" className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">{error}</p> : null}
@@ -1419,7 +1583,77 @@ function TasksPage({ user }: { user: User; state: AppState; refresh: () => void 
         {loading ? <p className="mt-6 text-sm text-slate-400">Loading group tasks…</p> : !groups.length ? <p className="mt-6 text-sm text-slate-400">Join a group to see and add shared tasks.</p> : <div className="mt-6 grid gap-4 lg:grid-cols-2">
           {statuses.map((status) => {
             const columnTasks = status === 'done' ? tasks.filter((task) => task.status === 'done') : tasks.filter((task) => task.status !== 'done');
-            return <div key={status} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4"><div className="mb-4 flex items-center justify-between"><p className="font-semibold text-white">{status === 'done' ? 'Done' : 'Pending'}</p><span className="text-xs text-slate-400">{columnTasks.length}</span></div><div className="space-y-3">{columnTasks.map((task) => <article key={task.id} className="rounded-xl border border-slate-800 bg-slate-900 p-3"><div className="flex items-start justify-between gap-2"><p className="font-medium text-white">{task.title}</p><span className="rounded-full bg-sky-500/15 px-2 py-1 text-[10px] font-semibold uppercase text-sky-200">{task.priority}</span></div>{task.description ? <p className="mt-2 text-sm text-slate-300">{task.description}</p> : null}<p className="mt-2 text-xs text-slate-400">Due {task.due_date || 'No deadline'}</p>{task.status === 'done' ? <p className="mt-2 text-xs font-medium text-emerald-300">Completed {task.completed_at ? new Date(task.completed_at).toLocaleString() : 'before completion tracking was added'}</p> : user.role === 'student' ? <button type="button" disabled={completingTaskId === task.id} onClick={() => void markTaskCompleted(task.id)} className="mt-3 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-emerald-950 hover:bg-emerald-400 disabled:opacity-50">{completingTaskId === task.id ? 'Saving…' : 'Mark completed'}</button> : <p className="mt-2 text-xs text-slate-400">Waiting for student completion</p>}</article>)}</div></div>;
+            return <div key={status} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4"><div className="mb-4 flex items-center justify-between"><p className="font-semibold text-white">{status === 'done' ? 'Done' : 'Pending'}</p><span className="text-xs text-slate-400">{columnTasks.length}</span></div><div className="space-y-3">{columnTasks.map((task) => <article key={task.id} className="rounded-xl border border-slate-800 bg-slate-900 p-3"><div className="flex items-start justify-between gap-2"><p className="font-medium text-white">{task.title}</p><span className="rounded-full bg-sky-500/15 px-2 py-1 text-[10px] font-semibold uppercase text-sky-200">{task.priority}</span></div>{task.description ? <p className="mt-2 text-sm text-slate-300">{task.description}</p> : null}<p className="mt-2 text-xs text-slate-400">Due {task.due_date || 'No deadline'}</p>
+{user.role === 'student' ? (
+  (() => {
+    const mySubmission = task.submissions?.find(
+      (submission: any) => submission.student_id === user.id
+    );
+
+    if (mySubmission?.status === 'submitted') {
+      return (
+        <p className="mt-3 text-xs font-medium text-emerald-300">
+          Submitted
+          {mySubmission.submitted_at
+            ? ` on ${new Date(mySubmission.submitted_at).toLocaleString()}`
+            : ''}
+        </p>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        disabled={completingTaskId === task.id || !mySubmission}
+        onClick={() => void markTaskCompleted(task.id)}
+        className="mt-3 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-emerald-950 hover:bg-emerald-400 disabled:opacity-50"
+      >
+        {completingTaskId === task.id
+          ? 'Saving…'
+          : mySubmission
+            ? 'Mark as submitted'
+            : 'Submission unavailable'}
+      </button>
+    );
+  })()
+) : (
+  <div className="mt-3 space-y-2">
+    <p className="text-xs font-semibold text-slate-300">
+      Student submissions ({task.submissions?.filter(
+        (submission: any) => submission.status === 'submitted'
+      ).length ?? 0}/{task.submissions?.length ?? 0})
+    </p>
+
+    {task.submissions?.length ? (
+      task.submissions.map((submission: any) => (
+        <div
+          key={submission.id}
+          className="flex items-center justify-between gap-2 text-xs"
+        >
+          <span className="text-slate-300">
+            {submission.student_name}
+          </span>
+          <span
+            className={
+              submission.status === 'submitted'
+                ? 'font-medium text-emerald-300'
+                : 'text-amber-300'
+            }
+          >
+            {submission.status === 'submitted'
+              ? 'Submitted'
+              : 'Pending'}
+          </span>
+        </div>
+      ))
+    ) : (
+      <p className="text-xs text-slate-400">
+        No student submissions found.
+      </p>
+    )}
+  </div>
+)}
+</article>)}</div></div>;
           })}
         </div>}
       </section>
@@ -1427,13 +1661,50 @@ function TasksPage({ user }: { user: User; state: AppState; refresh: () => void 
       {!loading && groups.length > 0 ? <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6"><div className="mb-4 flex items-center justify-between"><div><h3 className="text-xl font-bold text-white">Task history</h3><p className="mt-1 text-sm text-slate-400">Review when each task was assigned and, if completed, when it was finished.</p></div><span className="text-sm text-slate-400">{tasks.length} total</span></div>{tasks.length ? <div className="space-y-3">{[...tasks].sort((a, b) => (b.created_at || '').localeCompare(a.created_at || '')).map((task) => <article key={task.id} className="rounded-xl border border-slate-800 bg-slate-950/60 p-4"><div className="flex flex-wrap items-start justify-between gap-3"><div><p className="font-semibold text-white">{task.title}</p><p className="mt-1 text-sm text-slate-300">{task.description || 'No description added.'}</p></div><span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${task.status === 'done' ? 'bg-emerald-100 text-emerald-900' : 'bg-amber-100 text-amber-900'}`}>{task.status === 'done' ? 'Completed' : 'Pending'}</span></div><div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-slate-400"><span>Assigned {task.created_at ? new Date(task.created_at).toLocaleString() : 'date unavailable'}</span><span>Deadline {task.due_date || 'not set'}</span>{task.status === 'done' ? <span>Completed {task.completed_at ? new Date(task.completed_at).toLocaleString() : 'date unavailable'}</span> : null}</div></article>)}</div> : <p className="text-sm text-slate-400">Tasks will appear here as your group adds them.</p>}</section> : null}
 
       <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-        <h3 className="text-xl font-bold text-white">Add a group task</h3>
+        <h3 className="text-xl font-bold text-white">Add a task</h3>
         <form onSubmit={handleSubmit} className="mt-5 grid gap-4 md:grid-cols-2">
           <div className="md:col-span-2"><label className="mb-2 block text-sm text-slate-300">Task title</label><input required maxLength={160} value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" /></div>
           <div className="md:col-span-2"><label className="mb-2 block text-sm text-slate-300">Description</label><textarea required rows={4} value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} placeholder="Describe the work agreed on in your review" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white placeholder:text-slate-500" /></div>
+              <div>
+      <label className="mb-2 block text-sm text-slate-300">
+        Assign to
+      </label>
+      <select
+        value={assignmentType}
+        onChange={(event) => {
+          setAssignmentType(event.target.value as 'group' | 'individual');
+          setAssigneeId('');
+        }}
+        className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white"
+      >
+        <option value="group">Whole group</option>
+        <option value="individual">Individual student</option>
+      </select>
+    </div>
+
+  {assignmentType === 'individual' && (
+    <div>
+      <label className="mb-2 block text-sm text-slate-300">
+        Select student
+      </label>
+      <select
+        required
+        value={assigneeId}
+        onChange={(event) => setAssigneeId(event.target.value)}
+        className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white"
+      >
+        <option value="">Choose a student</option>
+        {students.map((student) => (
+          <option key={student.id} value={student.id}>
+            {student.full_name}
+          </option>
+        ))}
+      </select>
+    </div>
+  )}
           <div><label className="mb-2 block text-sm text-slate-300">Due date</label><input required type="date" min={new Date().toISOString().slice(0, 10)} value={form.dueDate} onChange={(event) => setForm({ ...form, dueDate: event.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" /></div>
           <div><label className="mb-2 block text-sm text-slate-300">Priority</label><select value={form.priority} onChange={(event) => setForm({ ...form, priority: event.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></div>
-          <button disabled={saving || !groups.length} type="submit" className="md:col-span-2 rounded-xl bg-sky-500 px-4 py-3 font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50">{saving ? 'Saving…' : 'Add group task'}</button>
+          <button disabled={saving || !groups.length} type="submit" className="md:col-span-2 rounded-xl bg-sky-500 px-4 py-3 font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50">{saving ? 'Saving…' : 'Add task'}</button>
         </form>
       </section>
     </div>
@@ -1527,9 +1798,70 @@ function MeetingsPage({ user }: { user: User; state: AppState }) {
   );
 }
 
-function NotificationsPage({ user, state }: { user: User; state: AppState }) {
+function NotificationsPage({ user }: { user: User; state: AppState }) {
+  const [notifications, setNotifications] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const loadNotifications = async () => {
+    setLoading(true);
+    setError('');
+
+    const { data, error: fetchError } = await supabase
+      .from('notifications')
+      .select('*')
+      .eq('user_id', user.id)
+      .order('created_at', { ascending: false });
+
+    if (fetchError) {
+      console.error('Could not load notifications:', fetchError.message);
+      setError(fetchError.message);
+      setLoading(false);
+      return;
+    }
+
+    setNotifications(data ?? []);
+    setLoading(false);
+
+    const unreadIds = (data ?? [])
+      .filter((item: any) => !item.is_read)
+      .map((item: any) => item.id);
+
+    if (unreadIds.length) {
+      const { error: updateError } = await supabase
+        .from('notifications')
+        .update({ is_read: true })
+        .eq('user_id', user.id)
+        .in('id', unreadIds);
+
+      if (updateError) {
+        console.error('Could not mark notifications as read:', updateError.message);
+      } else {
+        setNotifications((current) =>
+          current.map((item) => unreadIds.includes(item.id) ? { ...item, is_read: true } : item)
+        );
+      }
+    }
+  };
+
   useEffect(() => {
-    markNotificationsRead(user.id);
+    void loadNotifications();
+
+    const channel = supabase
+      .channel(`notifications-page-${user.id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'notifications',
+          filter: `user_id=eq.${user.id}`,
+        },
+        () => { void loadNotifications(); }
+      )
+      .subscribe();
+
+    return () => { void supabase.removeChannel(channel); };
   }, [user.id]);
 
   return (
@@ -1540,23 +1872,58 @@ function NotificationsPage({ user, state }: { user: User; state: AppState }) {
             <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Inbox</p>
             <h3 className="mt-2 text-2xl font-bold text-white">Notifications</h3>
           </div>
-          <span className="rounded-full bg-sky-500/10 px-3 py-1 text-xs text-sky-300">{state.notifications.filter((item) => item.userId === user.id).length} total</span>
+          <span className="rounded-full bg-sky-500/10 px-3 py-1 text-xs text-sky-300">
+            {notifications.length} total
+          </span>
         </div>
 
-        <div className="space-y-3">
-          {state.notifications
-            .filter((item) => item.userId === user.id)
-            .map((notification) => (
-              <div key={notification.id} className={`rounded-2xl border p-4 ${notification.read ? 'border-slate-800 bg-slate-950/60' : 'border-sky-500/30 bg-sky-500/5'}`}>
+        {error && (
+          <p className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">
+            Could not load notifications: {error}
+          </p>
+        )}
+
+        {loading ? (
+          <p className="py-8 text-center text-slate-400">Loading notifications...</p>
+        ) : notifications.length === 0 ? (
+          <div className="py-10 text-center">
+            <Bell className="mx-auto mb-3 h-8 w-8 text-slate-600" />
+            <p className="text-slate-300">You're all caught up.</p>
+            <p className="mt-1 text-sm text-slate-500">New updates will appear here.</p>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {notifications.map((notification: any) => (
+              <div
+                key={notification.id}
+                className={`rounded-2xl border p-4 ${
+                  notification.is_read
+                    ? 'border-slate-800 bg-slate-950/60'
+                    : 'border-sky-500/30 bg-sky-500/5'
+                }`}
+              >
                 <div className="flex items-center justify-between gap-3">
-                  <p className="font-semibold text-white">{notification.title}</p>
-                  {!notification.read ? <span className="rounded-full bg-sky-500 px-2 py-1 text-[10px] uppercase tracking-[0.2em] text-slate-950">New</span> : null}
+                  <p className="font-semibold text-white">
+                    {notification.title || 'EduBridge notification'}
+                  </p>
+                  {!notification.is_read && (
+                    <span className="rounded-full bg-sky-500 px-2 py-1 text-[10px] uppercase tracking-[0.2em] text-slate-950">
+                      New
+                    </span>
+                  )}
                 </div>
-                <p className="mt-2 text-sm text-slate-300">{notification.body}</p>
-                <p className="mt-3 text-xs text-slate-400">{notification.createdAt}</p>
+                <p className="mt-2 whitespace-pre-wrap text-sm text-slate-300">
+                  {notification.message || notification.body || notification.content || 'You have a new update.'}
+                </p>
+                <p className="mt-3 text-xs text-slate-500">
+                  {notification.created_at
+                    ? new Date(notification.created_at).toLocaleString()
+                    : ''}
+                </p>
               </div>
             ))}
-        </div>
+          </div>
+        )}
       </section>
     </div>
   );
