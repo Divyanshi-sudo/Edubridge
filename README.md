@@ -56,6 +56,10 @@ cp .env.example .env
 
 Apply [`supabase/migrations/20261129_teacher_group_join_codes.sql`](./supabase/migrations/20261129_teacher_group_join_codes.sql) to the same Supabase project configured in `.env` (for example, in the Supabase SQL Editor). It adds unique group invite codes and a faculty-only join function. After applying it, create a group as a student and share its code with a faculty member. The faculty member signs in to the same deployment, opens **Groups**, and enters the code. Both accounts then read the same group and membership records from Supabase.
 
+### Persist and share timetable availability
+
+Apply [`supabase/migrations/20261129170000_persist_shared_timetable_availability.sql`](./supabase/migrations/20261129170000_persist_shared_timetable_availability.sql) to the same Supabase project. Student and faculty PDF imports then save through `save_timetable_availability()` using the authenticated account ID, and connected group members can read each other's saved periods under row-level security.
+
 ## Architecture snapshot
 
 - Frontend: React + TypeScript + Vite + Tailwind

@@ -4,9 +4,11 @@ import TimetableUpload from '../components/TimetableUpload';
 import { extractPDFData } from '../lib/pdfExtractor';
 import { parseTimetableItems, type FreeSlot } from '../lib/timetableParser';
 import { supabase } from '../lib/supabase';
+import { databaseSlotsToDisplay, getAuthenticatedUserId, loadTimetableAvailability, saveTimetableAvailability, type TimetableAvailability } from '../lib/timetableAvailability';
 
 type SmartTimetableProps = {
   userId: string;
+  role: 'student' | 'faculty' | 'admin';
 };
 
 type Faculty = {
@@ -60,14 +62,6 @@ function formatTime(minutes: number): string {
   const displayHour = hour % 12 || 12;
 
   return `${displayHour}:${String(minute).padStart(2, '0')} ${period}`;
-}
-
-function convertToDatabaseTime(time: string): string {
-  const minutes = toMinutes(time);
-  const hours = Math.floor(minutes / 60);
-  const remainingMinutes = minutes % 60;
-
-  return `${String(hours).padStart(2, '0')}:${String(remainingMinutes).padStart(2, '0')}:00`;
 }
 
 function calculateIntersection(
@@ -125,41 +119,98 @@ function calculateIntersection(
   return result;
 }
 
-export default function SmartTimetable({ userId }: SmartTimetableProps) {
-  const [uploadedFile, setUploadedFile] = useState<File | null>(null);
+export default function SmartTimetable({ userId, role }: SmartTimetableProps) {
   const [freeSlots, setFreeSlots] = useState<FreeSlot[]>([]);
   const [faculty, setFaculty] = useState<Faculty[]>([]);
   const [selectedFaculty, setSelectedFaculty] = useState('');
   const [facultySlots, setFacultySlots] = useState<AvailabilityRecord[]>([]);
   const [commonSlots, setCommonSlots] = useState<FreeSlot[]>([]);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [isLoadingFaculty, setIsLoadingFaculty] = useState(true);
+  const [isLoadingFaculty] = useState(false);
   const [isLoadingAvailability, setIsLoadingAvailability] = useState(false);
   const [error, setError] = useState('');
   const [extractedText, setExtractedText] = useState('');
   const [saved, setSaved] = useState(false);
+  const [ownAvailability, setOwnAvailability] = useState<TimetableAvailability[]>([]);
+  const [peerLabel, setPeerLabel] = useState('Connected participant');
+  const [isLoadingTimetable, setIsLoadingTimetable] = useState(true);
 
-  // Load faculty members
-  useEffect(() => {
-    const loadFaculty = async () => {
-      const { data, error } = await supabase
-        .from('profiles')
-        .select('id, full_name, email, department')
-        .eq('role', 'faculty')
-        .order('full_name');
+  const reloadAvailability = async (uid = userId) => {
+    setIsLoadingTimetable(true);
+    setError('');
+    try {
+      const authenticatedUserId = await getAuthenticatedUserId();
+      if (authenticatedUserId !== uid) throw new Error('The signed-in account changed. Reload the page.');
+      const own = await loadTimetableAvailability(uid);
+      setOwnAvailability(own);
+      setFreeSlots(databaseSlotsToDisplay(own));
+      setSaved(own.length > 0);
 
-      if (error) {
-        console.error('Failed to load faculty:', error);
-        setError(error.message);
-      } else {
-        setFaculty(data || []);
+      const membershipRole = role === 'faculty' ? 'guide' : 'student';
+      const { data: memberships, error: membershipError } = await supabase
+        .from('group_members')
+        .select('group_id')
+        .eq('user_id', uid)
+        .eq('membership_role', membershipRole)
+        .order('created_at', { ascending: false })
+        .limit(1);
+      if (membershipError) throw membershipError;
+      const groupId = memberships?.[0]?.group_id;
+      if (!groupId) {
+        setFaculty([]);
+        setSelectedFaculty('');
+        setFacultySlots([]);
+        setCommonSlots([]);
+        return;
       }
 
-      setIsLoadingFaculty(false);
-    };
+      const peerRole = role === 'faculty' ? 'student' : 'guide';
+      const { data: groupMembers, error: membersError } = await supabase
+        .from('group_members')
+        .select('user_id, membership_role')
+        .eq('group_id', groupId)
+        .eq('membership_role', peerRole)
+        .neq('user_id', uid);
+      if (membersError) throw membersError;
+      const peerIds = [...new Set((groupMembers ?? []).map((member) => member.user_id))];
+      if (!peerIds.length) {
+        setFaculty([]);
+        setSelectedFaculty('');
+        setFacultySlots([]);
+        setCommonSlots([]);
+        return;
+      }
+      const { data: profiles, error: profilesError } = await supabase
+        .from('profiles')
+        .select('id, full_name, email, department')
+        .in('id', peerIds);
+      if (profilesError) throw profilesError;
+      const participants = profiles ?? [];
+      setFaculty(participants);
+      setPeerLabel(role === 'faculty' ? 'Student' : 'Teacher');
+      const selectedId = participants.some((participant) => participant.id === selectedFaculty)
+        ? selectedFaculty
+        : participants[0]?.id ?? '';
+      setSelectedFaculty(selectedId);
+      if (selectedId) {
+        const peerAvailability = await loadTimetableAvailability(selectedId);
+        setFacultySlots(peerAvailability);
+        setCommonSlots(calculateIntersection(databaseSlotsToDisplay(own), peerAvailability));
+      } else {
+        setFacultySlots([]);
+        setCommonSlots([]);
+      }
+    } catch (loadError) {
+      console.error('Failed to load shared timetable availability:', loadError);
+      setError(loadError instanceof Error ? loadError.message : 'Unable to load saved timetable availability.');
+    } finally {
+      setIsLoadingTimetable(false);
+    }
+  };
 
-    loadFaculty();
-  }, []);
+  useEffect(() => {
+    void reloadAvailability();
+  }, [userId, role]);
 
   // Load selected faculty availability
   const handleFacultyChange = async (facultyId: string) => {
@@ -173,14 +224,7 @@ export default function SmartTimetable({ userId }: SmartTimetableProps) {
     setIsLoadingAvailability(true);
 
     try {
-      const { data, error } = await supabase
-        .from('student_availability')
-        .select('day, start_time, end_time')
-        .eq('user_id', facultyId);
-
-      if (error) throw error;
-
-      const availability = data || [];
+      const availability = await loadTimetableAvailability(facultyId);
 
       setFacultySlots(availability);
 
@@ -202,12 +246,9 @@ export default function SmartTimetable({ userId }: SmartTimetableProps) {
 
   // Upload and save student availability
   const handleUpload = async (file: File) => {
-    setUploadedFile(file);
-    setFreeSlots([]);
     setCommonSlots([]);
     setExtractedText('');
     setError('');
-    setSaved(false);
     setIsAnalyzing(true);
 
     try {
@@ -218,38 +259,19 @@ export default function SmartTimetable({ userId }: SmartTimetableProps) {
       const parsed = parseTimetableItems(pdfData.items);
       const detectedSlots = parsed.freeSlots;
 
-      setFreeSlots(detectedSlots);
+      if (detectedSlots.length === 0) throw new Error('No free periods were detected. Check that the PDF has weekday headers and a time column.');
 
-      if (detectedSlots.length === 0) {
-        return;
-      }
-
-      const { error: deleteError } = await supabase
-        .from('student_availability')
-        .delete()
-        .eq('user_id', userId);
-
-      if (deleteError) throw deleteError;
-
-      const records = detectedSlots.map(slot => ({
-        user_id: userId,
-        day: slot.day,
-        start_time: convertToDatabaseTime(slot.start),
-        end_time: convertToDatabaseTime(slot.end),
-      }));
-
-      const { error: insertError } = await supabase
-        .from('student_availability')
-        .insert(records);
-
-      if (insertError) throw insertError;
-
+      const savedSlotCount = await saveTimetableAvailability(userId, detectedSlots);
+      console.info('PDF timetable saved', { userId, extractedSlotCount: detectedSlots.length, savedSlotCount });
+      const persistedSlots = await loadTimetableAvailability(userId);
+      setOwnAvailability(persistedSlots);
+      setFreeSlots(databaseSlotsToDisplay(persistedSlots));
       setSaved(true);
 
       // If a faculty member is already selected, recalculate
       if (selectedFaculty && facultySlots.length > 0) {
         setCommonSlots(
-          calculateIntersection(detectedSlots, facultySlots)
+          calculateIntersection(databaseSlotsToDisplay(persistedSlots), facultySlots)
         );
       }
     } catch (err) {
@@ -278,7 +300,7 @@ export default function SmartTimetable({ userId }: SmartTimetableProps) {
         </h1>
 
         <p className="mt-2 text-slate-500">
-          Discover your free periods and find common availability with your guide.
+          Discover your free periods and find common availability with your {role === 'faculty' ? 'student' : 'teacher'}.
         </p>
       </div>
 
@@ -293,11 +315,17 @@ export default function SmartTimetable({ userId }: SmartTimetableProps) {
         </p>
 
         <div className="mt-6">
-          <TimetableUpload
+        <TimetableUpload
             userId={userId}
             onUploaded={handleUpload}
           />
         </div>
+      </div>
+
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 text-sm text-slate-700">
+        <p><strong>Your timetable:</strong> {isLoadingTimetable ? 'Loading…' : ownAvailability.length ? `Uploaded (${ownAvailability.length} periods)` : 'Not uploaded'}</p>
+        {faculty.length ? <p className="mt-1"><strong>{peerLabel} timetable:</strong> {facultySlots.length ? `Uploaded (${facultySlots.length} periods)` : 'Not uploaded'}</p> : null}
+        {isLoadingTimetable ? null : <button type="button" onClick={() => void reloadAvailability()} className="mt-2 text-blue-700 underline">Refresh saved availability</button>}
       </div>
 
       {/* Loading */}
@@ -319,7 +347,7 @@ export default function SmartTimetable({ userId }: SmartTimetableProps) {
             Availability saved successfully!
           </p>
           <p className="mt-1 text-sm text-emerald-700">
-            Your availability is ready to compare with your guide.
+            Your availability is ready to compare with your {role === 'faculty' ? 'student' : 'teacher'}.
           </p>
         </div>
       )}
@@ -365,12 +393,12 @@ export default function SmartTimetable({ userId }: SmartTimetableProps) {
         </h2>
 
         <p className="mt-2 text-slate-500">
-          Select your guide to find the time when both of you are free.
+          Select your {role === 'faculty' ? 'student' : 'teacher'} to find the time when both of you are free.
         </p>
 
         <div className="mt-5">
           <label className="mb-2 block text-sm font-medium text-slate-700">
-            Select Guide
+            Select {role === 'faculty' ? 'Student' : 'Teacher'}
           </label>
 
           <select
@@ -380,7 +408,7 @@ export default function SmartTimetable({ userId }: SmartTimetableProps) {
             className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 outline-none focus:border-blue-500"
           >
             <option value="">
-              {isLoadingFaculty ? 'Loading guides...' : 'Choose a guide'}
+              {isLoadingFaculty ? 'Loading participants...' : `Choose a ${role === 'faculty' ? 'student' : 'teacher'}`}
             </option>
 
             {faculty.map(teacher => (
@@ -402,7 +430,7 @@ export default function SmartTimetable({ userId }: SmartTimetableProps) {
 
             {!isLoadingAvailability && facultySlots.length === 0 && (
               <div className="rounded-xl bg-amber-50 p-4 text-sm text-amber-800">
-                This guide hasn't uploaded their timetable yet.
+                {role === 'faculty' ? 'This student' : 'This teacher'} hasn't uploaded their timetable yet.
               </div>
             )}
 

@@ -6,6 +6,7 @@ import FeatureCard from './components/FeatureCard';
 import MetricTile from './components/MetricTile';
 import { extractPDFData } from './lib/pdfExtractor';
 import { parseTimetableItems } from './lib/timetableParser';
+import { loadTimetableAvailability, saveTimetableAvailability } from './lib/timetableAvailability';
 import SmartTimetable from './pages/SmartTimetable';
 import {
   BrowserRouter,
@@ -563,6 +564,7 @@ function DashboardShell({
         return [
             { label: 'Dashboard', path: '/dashboard', icon: LayoutDashboard },
             { label: 'Availability', path: '/bookings', icon: CalendarDays },
+            { label: 'Timetable sync', path: '/smart-timetable', icon: CalendarDays },
             { label: 'Groups', path: '/groups', icon: Users },
             { label: 'Documents', path: '/documents', icon: FileText },
             { label: 'Research', path: '/research', icon: BookOpen },
@@ -735,7 +737,7 @@ function PageRouter({ user, state, refresh }: { user: User; state: AppState; ref
     return <SemestersPage />;
   }
   if (pathname === '/smart-timetable') {
-  return <SmartTimetable userId={user.id} />;
+  return <SmartTimetable userId={user.id} role={user.role} />;
   }
   if (pathname === '/messages') {
   return user.role === 'student' || user.role === 'faculty'
@@ -758,12 +760,72 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
   const [myGroup, setMyGroup] = useState<any>(null);
   const [groupMembers, setGroupMembers] = useState<any[]>([]);
   const [guideName, setGuideName] = useState('');
+  const [ownTimetableUploaded, setOwnTimetableUploaded] = useState<boolean | null>(null);
+  const [peerTimetableUploaded, setPeerTimetableUploaded] = useState<boolean | null>(null);
+  const [timetableStatusError, setTimetableStatusError] = useState('');
 
   // Faculty stats
   const [assignedGroups, setAssignedGroups] = useState(0);
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const [weeklyReviews, setWeeklyReviews] = useState(0);
   const [overdueMilestones, setOverdueMilestones] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    const loadTimetableStatuses = async () => {
+      setOwnTimetableUploaded(null);
+      setPeerTimetableUploaded(null);
+      setTimetableStatusError('');
+      try {
+        const { count: ownCount, error: ownError } = await supabase
+          .from('student_availability')
+          .select('id', { count: 'exact', head: true })
+          .eq('user_id', user.id);
+        if (ownError) throw ownError;
+        const currentMembershipRole = user.role === 'faculty' ? 'guide' : 'student';
+        const peerMembershipRole = user.role === 'faculty' ? 'student' : 'guide';
+        const { data: memberships, error: membershipError } = await supabase
+          .from('group_members')
+          .select('group_id')
+          .eq('user_id', user.id)
+          .eq('membership_role', currentMembershipRole)
+          .order('created_at', { ascending: false })
+          .limit(1);
+        if (membershipError) throw membershipError;
+        let peerCount = 0;
+        const groupId = memberships?.[0]?.group_id;
+        if (groupId) {
+          const { data: peers, error: peersError } = await supabase
+            .from('group_members')
+            .select('user_id')
+            .eq('group_id', groupId)
+            .eq('membership_role', peerMembershipRole)
+            .neq('user_id', user.id);
+          if (peersError) throw peersError;
+          const peerIds = [...new Set((peers ?? []).map((peer) => peer.user_id))];
+          if (peerIds.length) {
+            const { count, error: peerAvailabilityError } = await supabase
+              .from('student_availability')
+              .select('id', { count: 'exact', head: true })
+              .in('user_id', peerIds);
+            if (peerAvailabilityError) throw peerAvailabilityError;
+            peerCount = count ?? 0;
+          }
+        }
+        if (active) {
+          setOwnTimetableUploaded((ownCount ?? 0) > 0);
+          setPeerTimetableUploaded(peerCount > 0);
+        }
+      } catch (statusError) {
+        console.error('Dashboard timetable status fetch failed:', statusError);
+        if (active) {
+          setTimetableStatusError(statusError instanceof Error ? statusError.message : 'Unable to check timetable status.');
+        }
+      }
+    };
+    void loadTimetableStatuses();
+    return () => { active = false; };
+  }, [user.id, user.role]);
 
   useEffect(() => {
     if (!supabase) { setLoading(false); return; }
@@ -935,6 +997,12 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
     ];
     return (
       <div className="space-y-8">
+        <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
+          <h3 className="mb-3 text-lg font-semibold text-white">Timetable status</h3>
+          <p className="text-sm text-slate-300">Teacher timetable: {timetableStatusError || ownTimetableUploaded === null ? (timetableStatusError ? 'Unavailable' : 'Loading…') : ownTimetableUploaded ? 'Uploaded' : 'Not uploaded'}</p>
+          <p className="mt-1 text-sm text-slate-300">Student timetable: {timetableStatusError || peerTimetableUploaded === null ? (timetableStatusError ? 'Unavailable' : 'Loading…') : peerTimetableUploaded ? 'Uploaded' : 'Not uploaded'}</p>
+          {timetableStatusError ? <p role="alert" className="mt-2 text-xs text-rose-300">{timetableStatusError}</p> : null}
+        </section>
         <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
           {facultyCards.map(({ label, value, icon: Icon }) => (
             <div key={label} className="rounded-3xl border border-slate-800 bg-slate-900/80 p-5">
@@ -972,6 +1040,12 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
 
   return (
     <div className="space-y-8">
+      <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
+        <h3 className="mb-3 text-lg font-semibold text-white">Timetable status</h3>
+        <p className="text-sm text-slate-300">Student timetable: {timetableStatusError || ownTimetableUploaded === null ? (timetableStatusError ? 'Unavailable' : 'Loading…') : ownTimetableUploaded ? 'Uploaded' : 'Not uploaded'}</p>
+        <p className="mt-1 text-sm text-slate-300">Teacher timetable: {timetableStatusError || peerTimetableUploaded === null ? (timetableStatusError ? 'Unavailable' : 'Loading…') : peerTimetableUploaded ? 'Uploaded' : 'Not uploaded'}</p>
+        {timetableStatusError ? <p role="alert" className="mt-2 text-xs text-rose-300">{timetableStatusError}</p> : null}
+      </section>
       <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
         {studentCards.map(({ label, value, icon: Icon }) => (
           <div key={label} className="rounded-3xl border border-slate-800 bg-slate-900/80 p-5">
@@ -1070,6 +1144,7 @@ function BookingPage({ user, state, refresh }: { user: User; state: AppState; re
   const [availabilityError, setAvailabilityError] = useState('');
   const [availabilityNotice, setAvailabilityNotice] = useState('');
   const [isUploadingTimetable, setIsUploadingTimetable] = useState(false);
+  const [savedTimetableSlotCount, setSavedTimetableSlotCount] = useState(0);
   const canBook = user.role === 'student';
   const activeBookingStatuses = ['pending', 'confirmed', 'reschedule_requested'];
   const selectedGuide = faculty.find((person) => person.id === selectedGuideId);
@@ -1107,6 +1182,18 @@ function BookingPage({ user, state, refresh }: { user: User; state: AppState; re
         ? booking.guideId === user.id
         : true)
     .sort((first, second) => `${second.date}${second.start}`.localeCompare(`${first.date}${first.start}`));
+
+  useEffect(() => {
+    if (user.role !== 'faculty') return;
+    let active = true;
+    void loadTimetableAvailability(user.id)
+      .then((slots) => { if (active) setSavedTimetableSlotCount(slots.length); })
+      .catch((error) => {
+        console.error('Unable to load saved faculty timetable:', error);
+        if (active) setAvailabilityError(error instanceof Error ? error.message : 'Unable to load saved timetable.');
+      });
+    return () => { active = false; };
+  }, [user.id, user.role]);
 
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -1176,6 +1263,16 @@ function BookingPage({ user, state, refresh }: { user: User; state: AppState; re
         'No free periods detected. Please upload a timetable containing clearly labelled days and time periods.'
       );
     }
+
+    const rpcSavedCount = await saveTimetableAvailability(user.id, parsed.freeSlots);
+    const persistedAvailability = await loadTimetableAvailability(user.id);
+    setSavedTimetableSlotCount(persistedAvailability.length);
+    console.info('Faculty PDF timetable saved', {
+      userId: user.id,
+      extractedSlotCount: parsed.freeSlots.length,
+      rpcSavedCount,
+      fetchedSlotCount: persistedAvailability.length,
+    });
 
     const meetingDuration = 45;
 
@@ -1501,6 +1598,7 @@ for (let offset = 0; offset < 6; offset++) {
       ) : user.role === 'faculty' ? (
         <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
           <div className="mb-5"><p className="text-xs uppercase tracking-[0.25em] text-sky-300">Guide availability</p><h3 className="mt-2 text-2xl font-bold text-white">Upload your timetable</h3><p className="mt-2 text-sm text-slate-400">Upload your weekly timetable PDF. EduBridge will detect your free periods and publish 45-minute meeting slots for the upcoming Monday–Saturday week. Your timetable refreshes when you upload it again.</p></div>
+          <p className="mb-4 text-sm text-slate-300"><strong>Your saved timetable:</strong> {savedTimetableSlotCount ? `Uploaded (${savedTimetableSlotCount} periods)` : 'Not uploaded'}</p>
           <div className="rounded-2xl border border-dashed border-slate-700 bg-slate-950/50 p-5"><label htmlFor="faculty-timetable-pdf" className="mb-3 block text-sm font-medium text-slate-200">Faculty timetable PDF</label><input id="faculty-timetable-pdf" type="file" accept=".pdf,application/pdf" onChange={handleTimetableUpload} disabled={isUploadingTimetable} className="block w-full text-sm text-slate-300 file:mr-4 file:rounded-xl file:border-0 file:bg-sky-500 file:px-4 file:py-2 file:font-semibold file:text-slate-950 hover:file:bg-sky-400 disabled:opacity-60" />{isUploadingTimetable ? <p className="mt-3 text-sm text-sky-300">Reading timetable and generating availability…</p> : null}</div>
           {availabilityError ? <p role="alert" className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">{availabilityError}</p> : null}{availabilityNotice ? <p role="status" className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">{availabilityNotice}</p> : null}
           <div className="mt-6 space-y-4">

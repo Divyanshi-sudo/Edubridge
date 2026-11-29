@@ -3,7 +3,7 @@ import { uploadTimetable } from '../lib/timetableStorage';
 
 type TimetableUploadProps = {
   userId: string;
-  onUploaded?: (file: File) => void;
+  onUploaded?: (file: File) => Promise<void> | void;
 };
 
 export default function TimetableUpload({
@@ -26,14 +26,8 @@ export default function TimetableUpload({
     setError('');
     setUploaded(false);
 
-    const allowedTypes = [
-      'image/png',
-      'image/jpeg',
-      'application/pdf',
-    ];
-
-    if (!allowedTypes.includes(selectedFile.type)) {
-      setError('Please upload a JPG, PNG, or PDF file.');
+    if (selectedFile.type !== 'application/pdf' && !selectedFile.name.toLowerCase().endsWith('.pdf')) {
+      setError('Please upload a PDF timetable.');
       event.target.value = '';
       return;
     }
@@ -45,6 +39,7 @@ export default function TimetableUpload({
     }
 
     setFile(selectedFile);
+    event.target.value = '';
 
     if (selectedFile.type.startsWith('image/')) {
       setPreview(URL.createObjectURL(selectedFile));
@@ -55,10 +50,14 @@ export default function TimetableUpload({
     setUploading(true);
 
     try {
-      await uploadTimetable(userId, selectedFile);
-
+      await onUploaded?.(selectedFile);
+      try {
+        await uploadTimetable(userId, selectedFile);
+      } catch (storageError) {
+        // The PDF copy is optional; availability persistence is the success criterion.
+        console.warn('Availability saved, but the PDF file copy could not be uploaded:', storageError);
+      }
       setUploaded(true);
-      onUploaded?.(selectedFile);
     } catch (err) {
       console.error('Timetable upload error:', err);
       setError(
@@ -107,12 +106,12 @@ export default function TimetableUpload({
           </p>
 
           <p className="mt-3 text-xs text-slate-500">
-            PNG, JPG or PDF · Maximum 10 MB
+            PDF · Maximum 10 MB
           </p>
 
           <input
             type="file"
-            accept="image/png,image/jpeg,application/pdf"
+            accept="application/pdf,.pdf"
             onChange={handleFileChange}
             className="hidden"
           />
@@ -163,7 +162,7 @@ export default function TimetableUpload({
 
             {uploaded && (
               <p className="text-sm text-emerald-400">
-                ✓ Timetable successfully saved to Supabase!
+                ✓ Timetable availability successfully saved to Supabase!
               </p>
             )}
           </div>
