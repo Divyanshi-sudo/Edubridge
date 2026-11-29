@@ -16,8 +16,10 @@ type Booking = {
   agenda: string;
   status: string;
   guide_response: string | null;
+  scheduled_by: string | null;
   person_name?: string;
 };
+type FacultyStudent = { id: string; full_name: string; group_id: string; group_name: string; key: string };
 
 const MEETING_PURPOSES = [
   'Project progress review',
@@ -77,6 +79,8 @@ export default function BookingsPage({ user }: { user: User }) {
   const [groupId, setGroupId] = useState('');
   const [guides, setGuides] = useState<Guide[]>([]);
   const [selectedGuideId, setSelectedGuideId] = useState('');
+  const [facultyStudents, setFacultyStudents] = useState<FacultyStudent[]>([]);
+  const [selectedFacultyStudentKey, setSelectedFacultyStudentKey] = useState('');
   const [slots, setSlots] = useState<FreeSlot[]>([]);
   const [selectedSlotId, setSelectedSlotId] = useState('');
   const [bookings, setBookings] = useState<Booking[]>([]);
@@ -92,6 +96,7 @@ export default function BookingsPage({ user }: { user: User }) {
 
   const isStudent = user.role === 'student';
   const selectedGuide = guides.find((guide) => guide.id === selectedGuideId);
+  const selectedFacultyStudent = facultyStudents.find((student) => student.key === selectedFacultyStudentKey);
   const selectedSlot = slots.find((slot) => slot.id === selectedSlotId);
   const submittedPurpose = purpose === 'Other' ? customPurpose.trim() : purpose;
 
@@ -99,7 +104,7 @@ export default function BookingsPage({ user }: { user: User }) {
     const column = isStudent ? 'student_id' : 'guide_id';
     const { data, error: bookingsError } = await supabase
       .from('bookings')
-      .select('id, student_id, guide_id, date, start, end, purpose, agenda, status, guide_response')
+      .select('id, student_id, guide_id, date, start, end, purpose, agenda, status, guide_response, scheduled_by')
       .eq(column, user.id)
       .order('date', { ascending: false });
     if (bookingsError) throw bookingsError;
@@ -187,10 +192,47 @@ export default function BookingsPage({ user }: { user: User }) {
             .from('group_members')
             .select('group_id')
             .eq('user_id', user.id)
-            .eq('membership_role', 'guide')
-            .limit(1);
+            .eq('membership_role', 'guide');
           if (membershipsError) throw membershipsError;
-          if (memberships?.[0]?.group_id) setGroupId(memberships[0].group_id);
+          const groupIds = [...new Set((memberships ?? []).map((membership) => membership.group_id))];
+          if (groupIds.length) {
+            const [{ data: groupRows, error: groupsError }, { data: studentMemberships, error: studentsError }] = await Promise.all([
+              supabase.from('edi_groups').select('id, name').in('id', groupIds),
+              supabase.from('group_members').select('group_id, user_id').in('group_id', groupIds).eq('membership_role', 'student'),
+            ]);
+            if (groupsError) throw groupsError;
+            if (studentsError) throw studentsError;
+            const studentIds = [...new Set((studentMemberships ?? []).map((membership) => membership.user_id))];
+            if (studentIds.length) {
+              const { data: profiles, error: profilesError } = await supabase
+                .from('profiles')
+                .select('id, full_name')
+                .in('id', studentIds);
+              if (profilesError) throw profilesError;
+              const options = (studentMemberships ?? []).flatMap((membership) => {
+                const profile = profiles?.find((item) => item.id === membership.user_id);
+                const group = groupRows?.find((item) => item.id === membership.group_id);
+                return profile ? [{
+                  id: profile.id,
+                  full_name: profile.full_name || 'Student',
+                  group_id: membership.group_id,
+                  group_name: group?.name || 'Academic group',
+                  key: `${membership.group_id}:${profile.id}`,
+                }] : [];
+              });
+              if (active) {
+                setFacultyStudents(options);
+                setSelectedFacultyStudentKey(options[0]?.key ?? '');
+                setGroupId(options[0]?.group_id ?? '');
+              }
+            } else if (active) {
+              setFacultyStudents([]);
+              setSelectedFacultyStudentKey('');
+            }
+          } else if (active) {
+            setFacultyStudents([]);
+            setSelectedFacultyStudentKey('');
+          }
         }
         await loadBookings();
       } catch (loadError) {
@@ -210,34 +252,42 @@ export default function BookingsPage({ user }: { user: User }) {
       setSlots([]);
       setSelectedSlotId('');
       setAvailabilityError('');
-      const guideId = isStudent ? selectedGuideId : user.id;
-      if (!guideId) return;
+      const peerId = isStudent ? selectedGuideId : selectedFacultyStudent?.id;
+      if (!peerId || (user.role === 'faculty' && !selectedFacultyStudent)) return;
       try {
         const { data, error: availabilityLoadError } = await supabase
           .from('student_availability')
-          .select('day, start_time, end_time')
-          .eq('user_id', guideId);
+          .select('user_id, day, start_time, end_time')
+          .in('user_id', isStudent ? [peerId] : [user.id, peerId]);
         if (availabilityLoadError) throw availabilityLoadError;
         const weekdayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
         const dateStart = upcomingWeekStart();
-        const generated: FreeSlot[] = [];
+        const generated = new Map<string, FreeSlot>();
         for (let offset = 0; offset < 6; offset++) {
           const date = new Date(dateStart);
           date.setDate(dateStart.getDate() + offset);
           const dayName = weekdayNames[date.getDay()];
-          const dayAvailability = (data ?? []).filter((item) => item.day === dayName);
-          for (const interval of dayAvailability) {
-            const intervalStart = toMinutes(interval.start_time);
-            const intervalEnd = toMinutes(interval.end_time);
-            if (intervalStart === null || intervalEnd === null) continue;
-            for (let start = intervalStart; start + 45 <= intervalEnd; start += 45) {
+          const peerIntervals = (data ?? []).filter((item) => item.user_id === peerId && item.day === dayName);
+          const ownIntervals = isStudent
+            ? []
+            : (data ?? []).filter((item) => item.user_id === user.id && item.day === dayName);
+          const ranges = isStudent
+            ? peerIntervals.map((item) => [toMinutes(item.start_time), toMinutes(item.end_time)] as const)
+            : ownIntervals.flatMap((own) => peerIntervals.map((peer) => [
+                Math.max(toMinutes(own.start_time) ?? 1440, toMinutes(peer.start_time) ?? 1440),
+                Math.min(toMinutes(own.end_time) ?? 0, toMinutes(peer.end_time) ?? 0),
+              ] as const));
+          for (const [rangeStart, rangeEnd] of ranges) {
+            if (rangeStart === null || rangeEnd === null) continue;
+            for (let start = rangeStart; start + 45 <= rangeEnd; start += 45) {
               const startTime = toDatabaseTime(start);
               const endTime = toDatabaseTime(start + 45);
-              generated.push({ id: `${localDateString(date)}|${startTime}`, date: localDateString(date), start: startTime, end: endTime });
+              const slot = { id: `${localDateString(date)}|${startTime}`, date: localDateString(date), start: startTime, end: endTime };
+              generated.set(slot.id, slot);
             }
           }
         }
-        if (active) setSlots(generated.sort((first, second) => `${first.date}${first.start}`.localeCompare(`${second.date}${second.start}`)));
+        if (active) setSlots([...generated.values()].sort((first, second) => `${first.date}${first.start}`.localeCompare(`${second.date}${second.start}`)));
       } catch (availabilityLoadError) {
         console.error('Could not load faculty timetable availability:', availabilityLoadError);
         if (active) setAvailabilityError(errorText(availabilityLoadError, 'Could not load timetable availability.'));
@@ -245,7 +295,7 @@ export default function BookingsPage({ user }: { user: User }) {
     };
     void loadAvailability();
     return () => { active = false; };
-  }, [isStudent, selectedGuideId, user.id]);
+  }, [isStudent, selectedGuideId, selectedFacultyStudent?.id, selectedFacultyStudent?.group_id, user.id, user.role]);
 
   const availableSlots = useMemo(() => slots.filter((slot) => !bookings.some((booking) =>
     booking.guide_id === (isStudent ? selectedGuideId : user.id) &&
@@ -276,6 +326,7 @@ export default function BookingsPage({ user }: { user: User }) {
         agenda: agenda.trim(),
         status: 'pending',
         guide_response: null,
+        scheduled_by: user.id,
       });
       if (insertError) throw insertError;
       await loadBookings();
@@ -285,6 +336,38 @@ export default function BookingsPage({ user }: { user: User }) {
     } catch (requestError) {
       console.error('Could not send meeting request:', requestError);
       setError(errorText(requestError, 'Could not send the meeting request.'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const scheduleForStudent = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!selectedFacultyStudent || !selectedSlot || !submittedPurpose || !agenda.trim()) {
+      setError('Choose a student, a shared open time, and enter the meeting details.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    setNotice('');
+    try {
+      const { error: scheduleError } = await supabase.rpc('schedule_meeting_as_guide', {
+        p_group_id: selectedFacultyStudent.group_id,
+        p_student_id: selectedFacultyStudent.id,
+        p_date: selectedSlot.date,
+        p_start: selectedSlot.start,
+        p_end: selectedSlot.end,
+        p_purpose: submittedPurpose,
+        p_agenda: agenda.trim(),
+      });
+      if (scheduleError) throw scheduleError;
+      await loadBookings();
+      setSelectedSlotId('');
+      setAgenda('');
+      setNotice(`Meeting scheduled with ${selectedFacultyStudent.full_name}. They will receive a notification.`);
+    } catch (scheduleError) {
+      console.error('Could not schedule a meeting with the student:', scheduleError);
+      setError(errorText(scheduleError, 'Could not schedule the meeting.'));
     } finally {
       setSaving(false);
     }
@@ -319,7 +402,7 @@ export default function BookingsPage({ user }: { user: User }) {
       <header>
         <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Academic workspace</p>
         <h2 className="mt-2 text-3xl font-bold text-white">Schedule</h2>
-        <p className="mt-2 text-sm text-slate-400">{isStudent ? 'Find your assigned faculty guide, choose an open time, and follow the request and reply.' : 'Review student requests, reply to them, and see your upcoming open times.'}</p>
+        <p className="mt-2 text-sm text-slate-400">{isStudent ? 'Find your assigned faculty guide, choose an open time, and follow the request and reply.' : 'Select a student, find a time you are both free, schedule meetings, and respond to student requests.'}</p>
       </header>
 
       {scheduleError ? <p role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">{scheduleError}</p> : null}
@@ -359,14 +442,57 @@ export default function BookingsPage({ user }: { user: User }) {
         </>
       ) : user.role === 'faculty' ? (
         <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-          <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Your availability</p><h3 className="mt-2 text-2xl font-bold text-white">Next week’s open times</h3>
-          {slots.length ? <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{slots.map((slot) => <div key={slot.id} className="rounded-xl border border-slate-800 bg-slate-950/60 p-4"><p className="font-medium text-white">{new Date(`${slot.date}T00:00:00`).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' })}</p><p className="mt-1 text-sm text-emerald-300">{formatTime(slot.start)}–{formatTime(slot.end)}</p></div>)}</div> : <p className="mt-5 rounded-xl border border-dashed border-slate-700 p-5 text-sm text-slate-400">Your saved timetable has no 45-minute openings next week. Update it in Timetable / Availability.</p>}
+          <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Schedule a student meeting</p>
+          <h3 className="mt-2 text-2xl font-bold text-white">Choose a student and a shared free time</h3>
+          {facultyStudents.length ? (
+            <>
+              <label className="mt-5 block text-sm text-slate-300">Select student
+                <select value={selectedFacultyStudentKey} onChange={(event) => {
+                  setSelectedFacultyStudentKey(event.target.value);
+                  setSelectedSlotId('');
+                }} className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white">
+                  {facultyStudents.map((student) => <option key={student.key} value={student.key}>{student.full_name} · {student.group_name}</option>)}
+                </select>
+              </label>
+              <div className="mt-6">
+                <div className="mb-3 flex items-end justify-between"><div><p className="text-xs uppercase tracking-[0.2em] text-sky-300">Shared availability</p><h4 className="mt-1 text-lg font-semibold text-white">Next week’s open times</h4></div><span className="text-xs text-slate-400">{availableSlots.length} open</span></div>
+                {availableSlots.length ? <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{availableSlots.map((slot) => <button key={slot.id} type="button" aria-pressed={selectedSlotId === slot.id} onClick={() => setSelectedSlotId(slot.id)} className={`rounded-2xl border p-4 text-left ${selectedSlotId === slot.id ? 'border-sky-400 bg-sky-500/10' : 'border-slate-800 bg-slate-950/60 hover:border-sky-500/50'}`}><span className="block text-sm font-semibold text-white">{new Date(`${slot.date}T00:00:00`).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' })}</span><span className="mt-1 block text-sm text-slate-300">{formatTime(slot.start)}–{formatTime(slot.end)}</span><span className="mt-3 inline-flex rounded-full bg-emerald-500/10 px-2 py-1 text-xs text-emerald-300">{selectedSlotId === slot.id ? 'Selected' : 'Available'}</span></button>)}</div> : <p className="rounded-2xl border border-dashed border-slate-700 p-5 text-sm text-slate-400">No shared free periods were found. Both you and the selected student need timetable availability for the same 45-minute period.</p>}
+              </div>
+              <form onSubmit={(event) => void scheduleForStudent(event)} className="mt-6 grid gap-4 md:grid-cols-2">
+                <div className="rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3 text-sm"><p className="text-slate-400">Meeting with</p><p className="mt-1 font-medium text-white">{selectedFacultyStudent?.full_name ?? 'Choose a student'}</p></div>
+                <div className="rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3 text-sm"><p className="text-slate-400">Selected time</p><p className="mt-1 font-medium text-white">{selectedSlot ? `${selectedSlot.date} · ${formatTime(selectedSlot.start)}–${formatTime(selectedSlot.end)}` : 'Choose an open time above'}</p></div>
+                <label className="text-sm text-slate-300 md:col-span-2">Meeting purpose<select value={purpose} onChange={(event) => setPurpose(event.target.value)} className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white">{MEETING_PURPOSES.map((item) => <option key={item}>{item}</option>)}</select></label>
+                {purpose === 'Other' ? <label className="text-sm text-slate-300 md:col-span-2">Purpose details<input required value={customPurpose} onChange={(event) => setCustomPurpose(event.target.value)} className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" placeholder="Describe what you want to discuss" /></label> : null}
+                <label className="text-sm text-slate-300 md:col-span-2">Agenda<textarea required value={agenda} onChange={(event) => setAgenda(event.target.value)} rows={3} className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" placeholder="What would you like to cover?" /></label>
+                <button type="submit" disabled={saving || !selectedSlot || !selectedFacultyStudent || !agenda.trim()} className="md:col-span-2 inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 py-3 font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"><CalendarDays className="h-4 w-4" />{saving ? 'Scheduling…' : 'Schedule meeting'}</button>
+              </form>
+            </>
+          ) : <p className="mt-5 rounded-xl border border-dashed border-slate-700 p-5 text-sm text-slate-400">No students were found in your guided groups yet.</p>}
         </section>
       ) : null}
 
       <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
         <div className="mb-5 flex items-center justify-between"><div><p className="text-xs uppercase tracking-[0.25em] text-sky-300">History</p><h3 className="mt-2 text-2xl font-bold text-white">Meeting requests and replies</h3></div><span className="rounded-full border border-slate-700 px-3 py-1 text-xs text-slate-300">{bookings.length} total</span></div>
-        {bookings.length ? <div className="space-y-4">{bookings.map((booking) => <article key={booking.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4"><div className="flex flex-col justify-between gap-3 md:flex-row"><div><p className="font-semibold text-white">{booking.purpose || 'Meeting'}</p><p className="mt-1 text-sm text-slate-300">{booking.date} · {formatTime(booking.start)}–{formatTime(booking.end)}</p><p className="mt-1 text-sm text-slate-400">{isStudent ? `Guide: ${booking.person_name}` : `Requested by ${booking.person_name}`}</p><p className="mt-2 text-sm text-slate-400">{booking.agenda}</p></div><span className={`h-fit rounded-full px-3 py-1 text-xs capitalize ${statusStyle(booking.status)}`}>{booking.status.replace(/_/g, ' ')}</span></div><div className="mt-4 rounded-xl border border-slate-800 bg-slate-900/50 p-3"><p className="text-xs font-semibold uppercase tracking-wide text-slate-400">{booking.guide_response ? 'Guide’s reply' : 'Request status'}</p><p className="mt-1 text-sm text-slate-200">{booking.guide_response || (booking.status === 'pending' ? 'Meeting requested. Waiting for your guide to reply.' : booking.status === 'confirmed' ? 'Your guide confirmed this meeting.' : booking.status === 'rejected' ? 'Your guide declined this request.' : `Request ${booking.status.replace(/_/g, ' ')}.`)}</p></div>{!isStudent && booking.status === 'pending' ? <div className="mt-4 space-y-3"><label className="block text-xs text-slate-400">Reply to student (optional)<textarea value={responses[booking.id] ?? ''} onChange={(event) => setResponses((current) => ({ ...current, [booking.id]: event.target.value }))} rows={2} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white" placeholder="Add a message with your response" /></label><div className="flex gap-2"><button type="button" disabled={saving} onClick={() => void replyToRequest(booking, 'confirmed')} className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-400 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-50"><Check className="h-3.5 w-3.5" />Confirm</button><button type="button" disabled={saving} onClick={() => void replyToRequest(booking, 'rejected')} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/30 px-3 py-2 text-xs font-semibold text-rose-200 disabled:opacity-50"><X className="h-3.5 w-3.5" />Decline</button></div></div> : null}</article>)}</div> : <div className="rounded-2xl border border-dashed border-slate-700 p-8 text-center"><Clock3 className="mx-auto h-8 w-8 text-slate-500" /><p className="mt-3 font-medium text-white">No meeting requests yet</p><p className="mt-1 text-sm text-slate-400">Requests and replies will appear here.</p></div>}
+        {bookings.length ? <div className="space-y-4">{bookings.map((booking) => {
+          const scheduledByMe = booking.scheduled_by === user.id;
+          const personLabel = isStudent
+            ? booking.scheduled_by === booking.guide_id ? `Scheduled by ${booking.person_name}` : `Guide: ${booking.person_name}`
+            : scheduledByMe ? `You scheduled this with ${booking.person_name}` : `Requested by ${booking.person_name}`;
+          const statusMessage = booking.guide_response || (booking.status === 'pending'
+            ? 'Meeting requested. Waiting for your guide to reply.'
+            : booking.status === 'confirmed'
+              ? isStudent
+                ? booking.scheduled_by === booking.guide_id ? 'Your guide scheduled this meeting.' : 'Your guide confirmed this meeting.'
+                : scheduledByMe ? 'You scheduled this meeting; the student was notified.' : 'Meeting confirmed; the student was notified.'
+              : booking.status === 'rejected'
+                ? 'Your guide declined this request.'
+                : `Request ${booking.status.replace(/_/g, ' ')}.`);
+          return <article key={booking.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+            <div className="flex flex-col justify-between gap-3 md:flex-row"><div><p className="font-semibold text-white">{booking.purpose || 'Meeting'}</p><p className="mt-1 text-sm text-slate-300">{booking.date} · {formatTime(booking.start)}–{formatTime(booking.end)}</p><p className="mt-1 text-sm text-slate-400">{personLabel}</p><p className="mt-2 text-sm text-slate-400">{booking.agenda}</p></div><span className={`h-fit rounded-full px-3 py-1 text-xs capitalize ${statusStyle(booking.status)}`}>{booking.status.replace(/_/g, ' ')}</span></div>
+            <div className="mt-4 rounded-xl border border-slate-800 bg-slate-900/50 p-3"><p className="text-xs font-semibold uppercase tracking-wide text-slate-400">{booking.guide_response ? 'Guide’s reply' : 'Meeting status'}</p><p className="mt-1 text-sm text-slate-200">{statusMessage}</p></div>
+            {!isStudent && booking.status === 'pending' ? <div className="mt-4 space-y-3"><label className="block text-xs text-slate-400">Reply to student (optional)<textarea value={responses[booking.id] ?? ''} onChange={(event) => setResponses((current) => ({ ...current, [booking.id]: event.target.value }))} rows={2} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white" placeholder="Add a message with your response" /></label><div className="flex gap-2"><button type="button" disabled={saving} onClick={() => void replyToRequest(booking, 'confirmed')} className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-400 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-50"><Check className="h-3.5 w-3.5" />Confirm</button><button type="button" disabled={saving} onClick={() => void replyToRequest(booking, 'rejected')} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/30 px-3 py-2 text-xs font-semibold text-rose-200 disabled:opacity-50"><X className="h-3.5 w-3.5" />Decline</button></div></div> : null}
+          </article>;
+        })}</div> : <div className="rounded-2xl border border-dashed border-slate-700 p-8 text-center"><Clock3 className="mx-auto h-8 w-8 text-slate-500" /><p className="mt-3 font-medium text-white">No meeting requests yet</p><p className="mt-1 text-sm text-slate-400">Requests and replies will appear here.</p></div>}
       </section>
     </div>
   );
