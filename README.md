@@ -64,6 +64,10 @@ Apply [`supabase/migrations/20261129170000_persist_shared_timetable_availability
 
 Apply [`supabase/migrations/20261129180000_research_submission_tracker.sql`](./supabase/migrations/20261129180000_research_submission_tracker.sql) to create private per-user conference submissions, paper version history, and PDF storage.
 
+### Schedule and meeting replies
+
+Apply [`supabase/migrations/20261129190000_booking_reply_text.sql`](./supabase/migrations/20261129190000_booking_reply_text.sql) to store faculty replies on meeting requests. The Schedule page reads faculty guides and availability from Supabase and stores student requests and faculty responses in the shared bookings table.
+
 ## Architecture snapshot
 
 - Frontend: React + TypeScript + Vite + Tailwind

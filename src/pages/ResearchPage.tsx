@@ -297,8 +297,8 @@ export default function ResearchPage({ user }: { user: User }) {
   return (
     <div className="space-y-8">
       <header>
-        <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Research workspace</p>
-        <h2 className="mt-2 text-3xl font-bold text-white">Paper submissions</h2>
+        <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Conference workspace</p>
+        <h2 className="mt-2 text-3xl font-bold text-white">Conferences</h2>
         <p className="mt-2 text-sm text-slate-400">Track the conferences you have submitted to, keep each paper version, and update its decision status.</p>
       </header>
 

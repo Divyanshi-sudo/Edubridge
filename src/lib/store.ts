@@ -202,19 +202,34 @@ export function respondToGroupInvitation(invitationId: string, recipientId: stri
   return invitation;
 }
 
-export function createTask(task: { title: string; assigneeId: string; dueDate: string; priority: 'low' | 'medium' | 'high'; milestone: string; groupId: string }) {
+export function createTaskDeadlineReminders(userId: string, tasks: Array<{ id: string; title: string; due_date: string | null; status: string }>) {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const soon = new Date(today);
+  soon.setDate(soon.getDate() + 2);
   const state = loadState();
-  state.tasks.push({
-    id: `t-${Date.now()}`,
-    title: task.title,
-    assigneeId: task.assigneeId,
-    dueDate: task.dueDate,
-    status: 'todo',
-    priority: task.priority,
-    milestone: task.milestone,
-    groupId: task.groupId,
-  });
-  saveState(state);
+  let created = false;
+
+  for (const task of tasks) {
+    if (!task.due_date || task.status === 'done') continue;
+    const due = new Date(`${task.due_date}T00:00:00`);
+    if (due < today || due > soon) continue;
+    const id = `task-deadline-${userId}-${task.id}`;
+    if (state.notifications.some((notification) => notification.id === id)) continue;
+    state.notifications.unshift({
+      id,
+      userId,
+      title: 'Task deadline coming soon',
+      body: `“${task.title}” is due ${task.due_date}. Complete it with your group before the deadline.`,
+      read: false,
+      href: '/tasks',
+      createdAt: new Date().toISOString(),
+    });
+    created = true;
+  }
+
+  if (created) saveState(state);
+  return created;
 }
 
 export function createBooking(booking: {

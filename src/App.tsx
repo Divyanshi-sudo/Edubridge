@@ -4,11 +4,10 @@ import { supabase } from './lib/supabase';
 import SummaryCard from './components/SummaryCard';
 import FeatureCard from './components/FeatureCard';
 import MetricTile from './components/MetricTile';
-import { extractPDFData } from './lib/pdfExtractor';
-import { parseTimetableItems } from './lib/timetableParser';
-import { loadTimetableAvailability, saveTimetableAvailability } from './lib/timetableAvailability';
 import SmartTimetable from './pages/SmartTimetable';
 import ResearchPage from './pages/ResearchPage';
+import BookingsPage from './pages/BookingsPage';
+import FacultyGroupsOverview from './components/FacultyGroupsOverview';
 import {
   BrowserRouter,
   Link,
@@ -21,7 +20,6 @@ import {
 } from 'react-router-dom';
 import {
   ArrowRight,
-  BookOpen,
   CalendarDays,
   CheckCircle2,
   ChevronRight,
@@ -50,7 +48,6 @@ import {
   Clock3,
   GraduationCap as TeacherIcon,
   Lock,
-  ExternalLink,
   UserRound,
   FolderKanban,
   Target,
@@ -60,16 +57,12 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import {
   createAnnouncement,
-  createBooking,
   createGroupInvitation,
-  createGuideAvailability,
-  createTask,
+  createTaskDeadlineReminders,
   loadState,
   markNotificationsRead,
-  removeGuideAvailability,
   respondToGroupInvitation,
   saveState,
-  updateBookingStatus,
 } from './lib/store';
 import type { AppState, User } from './types';
 
@@ -77,6 +70,12 @@ function App() {
   const [state, setState] = useState<AppState>(() => loadState());
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+
+  useEffect(() => {
+    const syncNotifications = () => setState(loadState());
+    window.addEventListener('edubridge-notifications-updated', syncNotifications);
+    return () => window.removeEventListener('edubridge-notifications-updated', syncNotifications);
+  }, []);
 
   const profileToUser = (profile: any): User => ({
     id: profile.id,
@@ -552,8 +551,7 @@ function DashboardShell({
         { label: 'Schedule', path: '/bookings', icon: CalendarDays },
         { label: 'Smart Timetable', path: '/smart-timetable', icon: CalendarDays },
         { label: 'Documents', path: '/documents', icon: FileText },
-        { label: 'Research', path: '/research', icon: BookOpen },
-        { label: 'Conferences', path: '/conferences', icon: Newspaper },
+        { label: 'Conferences', path: '/research', icon: Newspaper },
         { label: 'Tasks', path: '/tasks', icon: ClipboardList },
         { label: 'Meetings', path: '/meetings', icon: NotebookPen },
         { label: 'Messages', path: '/messages', icon: MessageSquareText },
@@ -565,9 +563,11 @@ function DashboardShell({
         return [
             { label: 'Dashboard', path: '/dashboard', icon: LayoutDashboard },
             { label: 'Timetable / Availability', path: '/smart-timetable', icon: CalendarDays },
+            { label: 'Schedule', path: '/bookings', icon: CalendarDays },
             { label: 'Groups', path: '/groups', icon: Users },
             { label: 'Documents', path: '/documents', icon: FileText },
-            { label: 'Research', path: '/research', icon: BookOpen },
+            { label: 'Conferences', path: '/research', icon: Newspaper },
+            { label: 'Tasks', path: '/tasks', icon: ClipboardList },
             { label: 'Meetings', path: '/meetings', icon: NotebookPen },
             { label: 'Messages', path: '/messages', icon: MessageSquareText },
             { label: 'Announcements', path: '/announcements', icon: MessageSquareText },
@@ -698,7 +698,7 @@ function PageRouter({ user, state, refresh }: { user: User; state: AppState; ref
   const { pathname } = useLocation();
 
   if (pathname === '/bookings') {
-    return <BookingPage user={user} state={state} refresh={refresh} />;
+    return <BookingsPage user={user} />;
   }
   if (pathname === '/documents') {
     return <DocumentsPage user={user} state={state} refresh={refresh} />;
@@ -707,7 +707,7 @@ function PageRouter({ user, state, refresh }: { user: User; state: AppState; ref
     return <ResearchPage user={user} />;
   }
   if (pathname === '/conferences') {
-    return <ConferencePage state={state} />;
+    return <Navigate to="/research" replace />;
   }
   if (pathname === '/tasks') {
     return <TasksPage user={user} state={state} refresh={refresh} />;
@@ -760,9 +760,6 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
   const [myGroup, setMyGroup] = useState<any>(null);
   const [groupMembers, setGroupMembers] = useState<any[]>([]);
   const [guideName, setGuideName] = useState('');
-  const [ownTimetableUploaded, setOwnTimetableUploaded] = useState<boolean | null>(null);
-  const [peerTimetableUploaded, setPeerTimetableUploaded] = useState<boolean | null>(null);
-  const [timetableStatusError, setTimetableStatusError] = useState('');
 
   // Faculty stats
   const [assignedGroups, setAssignedGroups] = useState(0);
@@ -770,62 +767,6 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
   const [weeklyReviews, setWeeklyReviews] = useState(0);
   const [overdueMilestones, setOverdueMilestones] = useState(0);
 
-  useEffect(() => {
-    let active = true;
-    const loadTimetableStatuses = async () => {
-      setOwnTimetableUploaded(null);
-      setPeerTimetableUploaded(null);
-      setTimetableStatusError('');
-      try {
-        const { count: ownCount, error: ownError } = await supabase
-          .from('student_availability')
-          .select('id', { count: 'exact', head: true })
-          .eq('user_id', user.id);
-        if (ownError) throw ownError;
-        const currentMembershipRole = user.role === 'faculty' ? 'guide' : 'student';
-        const peerMembershipRole = user.role === 'faculty' ? 'student' : 'guide';
-        const { data: memberships, error: membershipError } = await supabase
-          .from('group_members')
-          .select('group_id')
-          .eq('user_id', user.id)
-          .eq('membership_role', currentMembershipRole)
-          .order('created_at', { ascending: false })
-          .limit(1);
-        if (membershipError) throw membershipError;
-        let peerCount = 0;
-        const groupId = memberships?.[0]?.group_id;
-        if (groupId) {
-          const { data: peers, error: peersError } = await supabase
-            .from('group_members')
-            .select('user_id')
-            .eq('group_id', groupId)
-            .eq('membership_role', peerMembershipRole)
-            .neq('user_id', user.id);
-          if (peersError) throw peersError;
-          const peerIds = [...new Set((peers ?? []).map((peer) => peer.user_id))];
-          if (peerIds.length) {
-            const { count, error: peerAvailabilityError } = await supabase
-              .from('student_availability')
-              .select('id', { count: 'exact', head: true })
-              .in('user_id', peerIds);
-            if (peerAvailabilityError) throw peerAvailabilityError;
-            peerCount = count ?? 0;
-          }
-        }
-        if (active) {
-          setOwnTimetableUploaded((ownCount ?? 0) > 0);
-          setPeerTimetableUploaded(peerCount > 0);
-        }
-      } catch (statusError) {
-        console.error('Dashboard timetable status fetch failed:', statusError);
-        if (active) {
-          setTimetableStatusError(statusError instanceof Error ? statusError.message : 'Unable to check timetable status.');
-        }
-      }
-    };
-    void loadTimetableStatuses();
-    return () => { active = false; };
-  }, [user.id, user.role]);
 
   useEffect(() => {
     if (!supabase) { setLoading(false); return; }
@@ -872,11 +813,14 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
             // Open tasks for this group
             const { data: taskRows } = await supabase
               .from('tasks')
-              .select('id, title, due_date, status, priority, milestone, assignee_id')
+              .select('id, title, description, due_date, status, priority')
               .eq('group_id', membership.group_id)
               .neq('status', 'done');
-            setOpenTasks((taskRows ?? []).length);
-            setMyTasks((taskRows ?? []).slice(0, 4));
+            const sortedTasks = (taskRows ?? []).sort((a: any, b: any) => (a.due_date || '').localeCompare(b.due_date || ''));
+            const remindersCreated = createTaskDeadlineReminders(user.id, sortedTasks);
+            if (remindersCreated) refresh();
+            setOpenTasks(sortedTasks.length);
+            setMyTasks(sortedTasks.slice(0, 4));
           } else {
             setActiveProjects(0);
             setMyGroup(null);
@@ -997,15 +941,9 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
     ];
     return (
       <div className="space-y-8">
-        <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-          <h3 className="mb-3 text-lg font-semibold text-white">Timetable status</h3>
-          <p className="text-sm text-slate-300">Teacher timetable: {timetableStatusError || ownTimetableUploaded === null ? (timetableStatusError ? 'Unavailable' : 'Loading…') : ownTimetableUploaded ? 'Uploaded' : 'Not uploaded'}</p>
-          <p className="mt-1 text-sm text-slate-300">Student timetable: {timetableStatusError || peerTimetableUploaded === null ? (timetableStatusError ? 'Unavailable' : 'Loading…') : peerTimetableUploaded ? 'Uploaded' : 'Not uploaded'}</p>
-          {timetableStatusError ? <p role="alert" className="mt-2 text-xs text-rose-300">{timetableStatusError}</p> : null}
-        </section>
         <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
           {facultyCards.map(({ label, value, icon: Icon }) => (
-            <div key={label} className="rounded-3xl border border-slate-800 bg-slate-900/80 p-5">
+            <div key={label} className="rounded-3xl border border-slate-800 bg-transparent p-5">
               <div className="mb-5 flex items-center justify-between">
                 <span className="text-sm text-slate-400">{label}</span>
                 <span className="rounded-xl bg-sky-500/10 p-2 text-sky-300"><Icon className="h-4 w-4" /></span>
@@ -1014,18 +952,7 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
             </div>
           ))}
         </section>
-        {assignedGroups === 0 ? (
-          <div className="rounded-3xl border border-slate-800 bg-slate-900/80 p-8 text-center">
-            <Users className="mx-auto mb-4 h-10 w-10 text-slate-500" />
-            <h3 className="text-lg font-semibold text-white">No groups assigned yet</h3>
-            <p className="mt-2 text-sm text-slate-400">Students will invite you as their project guide. You'll see your groups here once you accept an invitation.</p>
-          </div>
-        ) : (
-          <div className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-            <h3 className="text-xl font-bold text-white mb-4">Your Groups</h3>
-            <p className="text-slate-400 text-sm">Navigate to <span className="text-sky-300">Groups</span> in the sidebar to manage your assigned student groups.</p>
-          </div>
-        )}
+        <FacultyGroupsOverview user={user} />
       </div>
     );
   }
@@ -1040,15 +967,9 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
 
   return (
     <div className="space-y-8">
-      <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-        <h3 className="mb-3 text-lg font-semibold text-white">Timetable status</h3>
-        <p className="text-sm text-slate-300">Student timetable: {timetableStatusError || ownTimetableUploaded === null ? (timetableStatusError ? 'Unavailable' : 'Loading…') : ownTimetableUploaded ? 'Uploaded' : 'Not uploaded'}</p>
-        <p className="mt-1 text-sm text-slate-300">Teacher timetable: {timetableStatusError || peerTimetableUploaded === null ? (timetableStatusError ? 'Unavailable' : 'Loading…') : peerTimetableUploaded ? 'Uploaded' : 'Not uploaded'}</p>
-        {timetableStatusError ? <p role="alert" className="mt-2 text-xs text-rose-300">{timetableStatusError}</p> : null}
-      </section>
       <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
         {studentCards.map(({ label, value, icon: Icon }) => (
-          <div key={label} className="rounded-3xl border border-slate-800 bg-slate-900/80 p-5">
+          <div key={label} className="rounded-3xl border border-slate-800 bg-transparent p-5">
             <div className="mb-5 flex items-center justify-between">
               <span className="text-sm text-slate-400">{label}</span>
               <span className="rounded-xl bg-sky-500/10 p-2 text-sky-300"><Icon className="h-4 w-4" /></span>
@@ -1060,7 +981,7 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
 
       <section className="grid gap-6 xl:grid-cols-[1.2fr_0.8fr]">
         {/* Task pipeline */}
-        <div className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
+        <div className="rounded-3xl border border-slate-800 bg-transparent p-6">
           <div className="mb-5 flex items-center justify-between">
             <h3 className="text-xl font-bold text-white">Project pipeline</h3>
             <button onClick={refresh} className="rounded-full border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:border-sky-500 hover:text-sky-300">Refresh</button>
@@ -1069,21 +990,21 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
             <div className="flex flex-col items-center justify-center py-10 text-center">
               <ClipboardList className="mb-3 h-8 w-8 text-slate-600" />
               <p className="text-slate-400 text-sm">No open tasks yet.</p>
-              <p className="text-slate-500 text-xs mt-1">Tasks assigned to your group will appear here.</p>
+              <p className="text-slate-500 text-xs mt-1">Group tasks and their deadlines will appear here.</p>
             </div>
           ) : (
             <div className="space-y-4">
               {myTasks.map((task: any) => (
-                <div key={task.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+                <div key={task.id} className="rounded-2xl border border-slate-800 bg-transparent p-4">
                   <div className="flex items-center justify-between gap-4">
                     <div>
                       <p className="font-semibold text-white">{task.title}</p>
-                      <p className="text-sm text-slate-400">Milestone: {task.milestone ?? '—'}</p>
+                      <p className="text-sm text-slate-400">{task.description || 'No description added.'}</p>
                     </div>
                     <span className="rounded-full bg-sky-500/10 px-2 py-1 text-[10px] uppercase tracking-[0.2em] text-sky-300">{task.priority}</span>
                   </div>
                   <div className="mt-4 flex items-center justify-between text-xs text-slate-400">
-                    <span>{task.due_date ?? '—'}</span>
+                    <span>Due {task.due_date ?? '—'}</span>
                     <span className="rounded-full border border-slate-700 px-2 py-1">{task.status}</span>
                   </div>
                 </div>
@@ -1093,7 +1014,7 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
         </div>
 
         {/* Active group */}
-        <div className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
+        <div className="rounded-3xl border border-slate-800 bg-transparent p-6">
           <h3 className="mb-5 text-xl font-bold text-white">Active group</h3>
           {!myGroup ? (
             <div className="flex flex-col items-center justify-center py-10 text-center">
@@ -1103,21 +1024,21 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
             </div>
           ) : (
             <>
-              <div className="rounded-2xl border border-sky-500/30 bg-sky-500/5 p-4">
+              <div className="rounded-2xl border border-sky-400/30 bg-transparent p-4">
                 <p className="text-sm uppercase tracking-[0.2em] text-sky-300">{myGroup.name}</p>
                 <h4 className="mt-2 text-xl font-bold text-white">{myGroup.project_title ?? myGroup.projectTitle ?? '—'}</h4>
                 <p className="mt-3 text-sm text-slate-300">{myGroup.abstract ?? ''}</p>
               </div>
               <div className="mt-5 space-y-3 text-sm text-slate-300">
-                <div className="flex items-center justify-between rounded-xl border border-slate-800 px-3 py-2">
+                <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-transparent px-3 py-2">
                   <span>Assigned guide</span>
                   <span className="font-medium text-white">{guideName || 'Not assigned'}</span>
                 </div>
-                <div className="flex items-center justify-between rounded-xl border border-slate-800 px-3 py-2">
+                <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-transparent px-3 py-2">
                   <span>Group members</span>
                   <span className="font-medium text-white">{groupMembers.filter((m: any) => m.role === 'student').length}</span>
                 </div>
-                <div className="flex items-center justify-between rounded-xl border border-slate-800 px-3 py-2">
+                <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-transparent px-3 py-2">
                   <span>Semester</span>
                   <span className="font-medium text-white">{myGroup.semester ?? '—'}</span>
                 </div>
@@ -1126,517 +1047,6 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
           )}
         </div>
       </section>
-    </div>
-  );
-}
-
-function BookingPage({ user, state, refresh }: { user: User; state: AppState; refresh: () => void }) {
-  const faculty = state.users.filter((person) => person.role === 'faculty');
-  const assignedGuideId = state.groups
-    .find((group) => group.memberIds.includes(user.id))
-    ?.guideIds.find((guideId) => faculty.some((person) => person.id === guideId));
-  const [selectedGuideId, setSelectedGuideId] = useState(assignedGuideId ?? faculty[0]?.id ?? '');
-  const [selectedSlotId, setSelectedSlotId] = useState('');
-  const [purpose, setPurpose] = useState('Prototype review');
-  const [agenda, setAgenda] = useState('Review the latest project progress and agree on next steps.');
-  const [requestError, setRequestError] = useState('');
-  const [requestNotice, setRequestNotice] = useState('');
-  const [availabilityError, setAvailabilityError] = useState('');
-  const [availabilityNotice, setAvailabilityNotice] = useState('');
-  const [isUploadingTimetable, setIsUploadingTimetable] = useState(false);
-  const [savedTimetableSlotCount, setSavedTimetableSlotCount] = useState(0);
-  const canBook = user.role === 'student';
-  const activeBookingStatuses = ['pending', 'confirmed', 'reschedule_requested'];
-  const selectedGuide = faculty.find((person) => person.id === selectedGuideId);
-  // Show only the upcoming Monday-Saturday availability week.
-  const availabilityWeekStart = new Date();
-  availabilityWeekStart.setHours(0, 0, 0, 0);
-  const currentDay = availabilityWeekStart.getDay();
-  const daysUntilMonday = currentDay === 0 ? 1 : currentDay === 1 ? 0 : 8 - currentDay;
-  availabilityWeekStart.setDate(availabilityWeekStart.getDate() + daysUntilMonday);
-  const availabilityWeekEnd = new Date(availabilityWeekStart);
-  availabilityWeekEnd.setDate(availabilityWeekStart.getDate() + 5);
-  const availabilityWeekStartString = availabilityWeekStart.toISOString().slice(0, 10);
-  const availabilityWeekEndString = availabilityWeekEnd.toISOString().slice(0, 10);
-  const availableSlots = state.guideAvailability
-    .filter((slot) => {
-      const occupied = state.bookings.some((booking) =>
-        booking.guideId === slot.guideId &&
-        booking.date === slot.date &&
-        activeBookingStatuses.includes(booking.status) &&
-        booking.start < slot.end &&
-        slot.start < booking.end,
-      );
-      return slot.guideId === selectedGuideId &&
-        slot.date >= availabilityWeekStartString &&
-        slot.date <= availabilityWeekEndString &&
-        new Date(`${slot.date}T00:00:00`).getDay() !== 0 &&
-        !occupied;
-    })
-    .sort((first, second) => `${first.date}${first.start}`.localeCompare(`${second.date}${second.start}`));
-  const selectedSlot = availableSlots.find((slot) => slot.id === selectedSlotId);
-  const requests = state.bookings
-    .filter((booking) => user.role === 'student'
-      ? booking.studentId === user.id
-      : user.role === 'faculty'
-        ? booking.guideId === user.id
-        : true)
-    .sort((first, second) => `${second.date}${second.start}`.localeCompare(`${first.date}${first.start}`));
-
-  useEffect(() => {
-    if (user.role !== 'faculty') return;
-    let active = true;
-    void loadTimetableAvailability(user.id)
-      .then((slots) => { if (active) setSavedTimetableSlotCount(slots.length); })
-      .catch((error) => {
-        console.error('Unable to load saved faculty timetable:', error);
-        if (active) setAvailabilityError(error instanceof Error ? error.message : 'Unable to load saved timetable.');
-      });
-    return () => { active = false; };
-  }, [user.id, user.role]);
-
-  const handleSubmit = (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!canBook || !selectedGuide || !selectedSlot) {
-      setRequestError('Choose a guide and one of their available times before requesting a meeting.');
-      return;
-    }
-    if (!purpose.trim() || !agenda.trim()) {
-      setRequestError('Enter a meeting purpose and agenda.');
-      return;
-    }
-    try {
-      createBooking({
-        groupId: state.groups.find((group) => group.memberIds.includes(user.id))?.id ?? state.groups[0]?.id ?? 'g-edu-01',
-        studentId: user.id,
-        guideId: selectedGuide.id,
-        date: selectedSlot.date,
-        start: selectedSlot.start,
-        end: selectedSlot.end,
-        purpose: purpose.trim(),
-        agenda: agenda.trim(),
-      });
-      refresh();
-      setSelectedSlotId('');
-      setRequestError('');
-      setRequestNotice('Your meeting request has been sent to the selected guide.');
-    } catch (error) {
-      setRequestError(error instanceof Error ? error.message : 'Unable to create booking.');
-    }
-  };
-
-  const toMinutes = (time: string) => {
-    const match = time.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
-    if (!match) throw new Error(`Could not understand timetable time: ${time}`);
-    let hour = Number(match[1]) % 12;
-    if (match[3].toUpperCase() === 'PM') hour += 12;
-    return hour * 60 + Number(match[2]);
-  };
-  const to24Hour = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
-  const weekdayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-
-  const handleTimetableUpload = async (
-  event: React.ChangeEvent<HTMLInputElement>
-) => {
-  const input = event.currentTarget;
-  const file = input.files?.[0];
-
-  if (!file) return;
-
-  setAvailabilityError('');
-  setAvailabilityNotice('');
-  setIsUploadingTimetable(true);
-
-  try {
-    if (
-      file.type !== 'application/pdf' &&
-      !file.name.toLowerCase().endsWith('.pdf')
-    ) {
-      throw new Error('Please upload a PDF timetable.');
-    }
-
-    const pdfData = await extractPDFData(file);
-    const parsed = parseTimetableItems(pdfData.items);
-
-    if (!parsed.freeSlots || parsed.freeSlots.length === 0) {
-      throw new Error(
-        'No free periods detected. Please upload a timetable containing clearly labelled days and time periods.'
-      );
-    }
-
-    const rpcSavedCount = await saveTimetableAvailability(user.id, parsed.freeSlots);
-    const persistedAvailability = await loadTimetableAvailability(user.id);
-    setSavedTimetableSlotCount(persistedAvailability.length);
-    console.info('Faculty PDF timetable saved', {
-      userId: user.id,
-      extractedSlotCount: parsed.freeSlots.length,
-      rpcSavedCount,
-      fetchedSlotCount: persistedAvailability.length,
-    });
-
-    const meetingDuration = 45;
-
-    const weekdayNames = [
-      'Sunday',
-      'Monday',
-      'Tuesday',
-      'Wednesday',
-      'Thursday',
-      'Friday',
-      'Saturday',
-    ];
-
-    const toMinutes = (time: string) => {
-      const match = time.match(
-        /^(\d{1,2}):(\d{2})\s*(AM|PM)$/i
-      );
-
-      if (!match) {
-        throw new Error(`Invalid time format: ${time}`);
-      }
-
-      let hour = Number(match[1]) % 12;
-
-      if (match[3].toUpperCase() === 'PM') {
-        hour += 12;
-      }
-
-      return hour * 60 + Number(match[2]);
-    };
-
-    const to24Hour = (minutes: number) =>
-      `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(
-        minutes % 60
-      ).padStart(2, '0')}`;
-
-    /*
-     * STEP 1:
-     * Merge overlapping and consecutive free periods for each weekday.
-     */
-
-    const freePeriodsByDay: Record<
-      string,
-      { start: number; end: number }[]
-    > = {};
-
-    for (const slot of parsed.freeSlots) {
-      const start = toMinutes(slot.start);
-      const end = toMinutes(slot.end);
-
-      if (end <= start) continue;
-
-      if (!freePeriodsByDay[slot.day]) {
-        freePeriodsByDay[slot.day] = [];
-      }
-
-      freePeriodsByDay[slot.day].push({
-        start,
-        end,
-      });
-    }
-
-    for (const day of Object.keys(freePeriodsByDay)) {
-      const periods = freePeriodsByDay[day].sort(
-        (a, b) => a.start - b.start
-      );
-
-      const merged: { start: number; end: number }[] = [];
-
-      for (const period of periods) {
-        const previous = merged[merged.length - 1];
-
-        if (previous && period.start <= previous.end) {
-          previous.end = Math.max(previous.end, period.end);
-        } else {
-          merged.push({ ...period });
-        }
-      }
-
-      freePeriodsByDay[day] = merged;
-    }
-
-    /*
- * STEP 2:
- * Generate meeting slots for Monday to Saturday
- * of the current/upcoming week only.
- */
-
-const today = new Date();
-today.setHours(0, 0, 0, 0);
-
-const generated: {
-  date: string;
-  start: string;
-  end: string;
-}[] = [];
-
-// Publish the upcoming Monday-Saturday week (never Sunday).
-const weekStart = new Date(today);
-const dayOfWeek = today.getDay();
-const daysUntilNextMonday = dayOfWeek === 0 ? 1 : 8 - dayOfWeek;
-weekStart.setDate(today.getDate() + daysUntilNextMonday);
-
-for (let offset = 0; offset < 6; offset++) {
-  const date = new Date(weekStart);
-  date.setDate(weekStart.getDate() + offset);
-  const dayName = weekdayNames[date.getDay()];
-  if (dayName === 'Sunday') continue;
-
-  const periods = freePeriodsByDay[dayName] ?? [];
-  if (!periods.length) continue;
-
-  const dateString = [
-    date.getFullYear(),
-    String(date.getMonth() + 1).padStart(2, '0'),
-    String(date.getDate()).padStart(2, '0'),
-  ].join('-');
-
-  for (const period of periods) {
-    for (let start = period.start; start + meetingDuration <= period.end; start += meetingDuration) {
-      generated.push({ date: dateString, start: to24Hour(start), end: to24Hour(start + meetingDuration) });
-    }
-  }
-}
-
-    /*
-     * STEP 3:
-     * Remove exact duplicates from the generated list.
-     */
-
-    const uniqueGenerated = Array.from(
-      new Map(
-        generated.map((slot) => [
-          `${slot.date}|${slot.start}|${slot.end}`,
-          slot,
-        ])
-      ).values()
-    );
-
-    if (!uniqueGenerated.length) {
-      throw new Error(
-        'The timetable was read, but no 45-minute meeting slots could be generated.'
-      );
-    }
-
-    /*
-     * STEP 4:
-     * Remove the guide's old future availability,
-     * but preserve slots that have meeting requests.
-     */
-
-      const currentState = loadState();
-
-  // Ensure the authenticated Supabase faculty account exists
-  // in EduBridge's local store as well.
-  const localGuide = currentState.users.find(
-    (storedUser) => storedUser.id === user.id
-  );
-
-  if (!localGuide) {
-    currentState.users.push({
-      ...user,
-      password: '',
-      role: 'faculty',
-    });
-
-    saveState(currentState);
-  }
-
-    const todayString = [
-      today.getFullYear(),
-      String(today.getMonth() + 1).padStart(2, '0'),
-      String(today.getDate()).padStart(2, '0'),
-    ].join('-');
-
-    const removableSlots = currentState.guideAvailability.filter(
-      (slot) => {
-        if (slot.guideId !== user.id) return false;
-        if (slot.date < todayString) return false;
-
-        const hasBooking = currentState.bookings.some(
-          (booking) =>
-            booking.guideId === user.id &&
-            booking.date === slot.date &&
-            activeBookingStatuses.includes(booking.status) &&
-            booking.start < slot.end &&
-            slot.start < booking.end
-        );
-
-        return !hasBooking;
-      }
-    );
-
-    // Remove old unbooked future slots in one state update. This avoids
-    // stale IDs causing "availability slot could not be found" errors.
-    currentState.guideAvailability = currentState.guideAvailability.filter(
-      (slot) => !removableSlots.some((removable) => removable.id === slot.id)
-    );
-    saveState(currentState);
-
-    /*
-     * STEP 5:
-     * Publish slots, preserving existing bookings.
-     */
-
-    let created = 0;
-    let skipped = 0;
-    const errors: string[] = [];
-
-    for (const slot of uniqueGenerated) {
-      const latestState = loadState();
-
-      const hasBooking = latestState.bookings.some(
-        (booking) =>
-          booking.guideId === user.id &&
-          booking.date === slot.date &&
-          activeBookingStatuses.includes(booking.status) &&
-          booking.start < slot.end &&
-          slot.start < booking.end
-      );
-
-      if (hasBooking) {
-        skipped++;
-        continue;
-      }
-
-      const alreadyExists = latestState.guideAvailability.some(
-        (existing) =>
-          existing.guideId === user.id &&
-          existing.date === slot.date &&
-          existing.start === slot.start &&
-          existing.end === slot.end
-      );
-
-      if (alreadyExists) {
-        skipped++;
-        continue;
-      }
-
-      try {
-        createGuideAvailability({
-          guideId: user.id,
-          ...slot,
-        });
-
-        created++;
-      } catch (error) {
-        skipped++;
-
-        if (errors.length < 5) {
-          errors.push(
-            error instanceof Error
-              ? error.message
-              : String(error)
-          );
-        }
-      }
-    }
-
-    refresh();
-
-    setAvailabilityNotice(
-      `Timetable processed successfully. ${created} meeting slots published for the upcoming Monday–Saturday week. ${
-        skipped > 0 ? `${skipped} slots skipped.` : ''
-      } ${
-        errors.length
-          ? `Errors: ${errors.join(' | ')}`
-          : ''
-      }`
-    );
-
-  } catch (error) {
-    setAvailabilityError(
-      error instanceof Error
-        ? error.message
-        : 'Unable to process timetable PDF.'
-    );
-  } finally {
-    setIsUploadingTimetable(false);
-    input.value = '';
-  }
-};
-
-  const handleRemoveAvailability = (slotId: string) => {
-    try {
-      removeGuideAvailability(slotId, user.id);
-      setAvailabilityError('');
-      setAvailabilityNotice('Availability removed.');
-      refresh();
-    } catch (error) {
-      setAvailabilityError(error instanceof Error ? error.message : 'Unable to remove availability.');
-    }
-  };
-
-  return (
-    <div className="space-y-8">
-      {canBook ? (
-        <>
-          <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-            <div className="mb-6">
-              <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Step 1 · Select your guide</p>
-              <h3 className="mt-2 text-2xl font-bold text-white">Find a faculty guide</h3>
-              <p className="mt-2 text-sm text-slate-400">Choose a guide to see only the meeting times they have published as available.</p>
-            </div>
-            {faculty.length ? (
-              <div className="grid gap-5 lg:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]">
-                <div>
-                  <label htmlFor="guide-select" className="mb-2 block text-sm text-slate-300">Faculty guide</label>
-                  <select id="guide-select" value={selectedGuideId} onChange={(event) => { setSelectedGuideId(event.target.value); setSelectedSlotId(''); setRequestNotice(''); }} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white">
-                    {faculty.map((guide) => <option key={guide.id} value={guide.id}>{guide.fullName} · {guide.department}</option>)}
-                  </select>
-                  {selectedGuide ? <div className="mt-4 rounded-2xl border border-sky-500/20 bg-sky-500/5 p-4"><p className="font-semibold text-white">{selectedGuide.fullName}</p><p className="mt-1 text-sm text-sky-300">{selectedGuide.department}</p><p className="mt-3 text-sm leading-6 text-slate-300">{selectedGuide.profile}</p></div> : null}
-                </div>
-                <div>
-                  <div className="mb-3 flex items-end justify-between gap-3"><div><p className="text-xs uppercase tracking-[0.2em] text-sky-300">Step 2 · Check availability</p><h4 className="mt-1 text-lg font-semibold text-white">Open meeting times</h4></div><span className="text-xs text-slate-400">{availableSlots.length} available</span></div>
-                  {availableSlots.length ? <div className="grid gap-3 sm:grid-cols-2">{availableSlots.map((slot) => { const selected = selectedSlotId === slot.id; return <button key={slot.id} type="button" aria-pressed={selected} onClick={() => { setSelectedSlotId(slot.id); setRequestError(''); setRequestNotice(''); }} className={`rounded-2xl border p-4 text-left transition ${selected ? 'border-sky-400 bg-sky-500/10 ring-1 ring-sky-400/40' : 'border-slate-800 bg-slate-950/60 hover:border-sky-500/50'}`}><span className="block text-sm font-semibold text-white">{new Date(`${slot.date}T00:00:00`).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</span><span className="mt-1 block text-sm text-slate-300">{slot.start}–{slot.end}</span><span className={`mt-3 inline-flex rounded-full px-2 py-1 text-xs ${selected ? 'bg-sky-500 text-slate-950' : 'bg-emerald-500/10 text-emerald-300'}`}>{selected ? 'Selected' : 'Available'}</span></button>; })}</div> : <div className="rounded-2xl border border-dashed border-slate-700 bg-slate-950/40 p-6 text-sm text-slate-400">This guide has no open times published right now. Select another guide or check again later.</div>}
-                </div>
-              </div>
-            ) : <div className="rounded-2xl border border-dashed border-slate-700 p-6 text-sm text-slate-400">No faculty guides are available to select yet.</div>}
-          </section>
-          <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6"><div className="mb-5"><p className="text-xs uppercase tracking-[0.25em] text-sky-300">Step 3 · Send a request</p><h3 className="mt-2 text-xl font-bold text-white">Request to meet your guide</h3></div><form onSubmit={handleSubmit} className="grid gap-4 md:grid-cols-2"><div className="rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3 text-sm"><p className="text-slate-400">Selected guide</p><p className="mt-1 font-medium text-white">{selectedGuide?.fullName ?? 'Choose a guide above'}</p></div><div className="rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3 text-sm"><p className="text-slate-400">Selected time</p><p className="mt-1 font-medium text-white">{selectedSlot ? `${selectedSlot.date} · ${selectedSlot.start}–${selectedSlot.end}` : 'Choose an available time above'}</p></div><div className="md:col-span-2"><label htmlFor="meeting-purpose" className="mb-2 block text-sm text-slate-300">Meeting purpose</label><input id="meeting-purpose" required value={purpose} onChange={(event) => setPurpose(event.target.value)} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" /></div><div className="md:col-span-2"><label htmlFor="meeting-agenda" className="mb-2 block text-sm text-slate-300">Agenda for your guide</label><textarea id="meeting-agenda" required value={agenda} onChange={(event) => setAgenda(event.target.value)} rows={3} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" /></div>{requestError ? <p role="alert" className="md:col-span-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">{requestError}</p> : null}{requestNotice ? <p role="status" className="md:col-span-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">{requestNotice}</p> : null}<button type="submit" disabled={!selectedSlot || !selectedGuide} className="md:col-span-2 inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 py-3 font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"><CalendarDays className="h-4 w-4" />Send meeting request</button></form></section>
-        </>
-      ) : user.role === 'faculty' ? (
-        <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-          <div className="mb-5"><p className="text-xs uppercase tracking-[0.25em] text-sky-300">Guide availability</p><h3 className="mt-2 text-2xl font-bold text-white">Upload your timetable</h3><p className="mt-2 text-sm text-slate-400">Upload your weekly timetable PDF. EduBridge will detect your free periods and publish 45-minute meeting slots for the upcoming Monday–Saturday week. Your timetable refreshes when you upload it again.</p></div>
-          <p className="mb-4 text-sm text-slate-300"><strong>Your saved timetable:</strong> {savedTimetableSlotCount ? `Uploaded (${savedTimetableSlotCount} periods)` : 'Not uploaded'}</p>
-          <div className="rounded-2xl border border-dashed border-slate-700 bg-slate-950/50 p-5"><label htmlFor="faculty-timetable-pdf" className="mb-3 block text-sm font-medium text-slate-200">Faculty timetable PDF</label><input id="faculty-timetable-pdf" type="file" accept=".pdf,application/pdf" onChange={handleTimetableUpload} disabled={isUploadingTimetable} className="block w-full text-sm text-slate-300 file:mr-4 file:rounded-xl file:border-0 file:bg-sky-500 file:px-4 file:py-2 file:font-semibold file:text-slate-950 hover:file:bg-sky-400 disabled:opacity-60" />{isUploadingTimetable ? <p className="mt-3 text-sm text-sky-300">Reading timetable and generating availability…</p> : null}</div>
-          {availabilityError ? <p role="alert" className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">{availabilityError}</p> : null}{availabilityNotice ? <p role="status" className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">{availabilityNotice}</p> : null}
-          <div className="mt-6 space-y-4">
-            {(() => {
-              const facultySlots = state.guideAvailability
-                .filter((slot) =>
-                  slot.guideId === user.id &&
-                  slot.date >= availabilityWeekStartString &&
-                  slot.date <= availabilityWeekEndString &&
-                  new Date(`${slot.date}T00:00:00`).getDay() !== 0
-                )
-                .sort((a, b) => `${a.date}${a.start}`.localeCompare(`${b.date}${b.start}`));
-              const byDate = new Map<string, typeof facultySlots>();
-              facultySlots.forEach((slot) => {
-                const daySlots = byDate.get(slot.date) ?? [];
-                daySlots.push(slot);
-                byDate.set(slot.date, daySlots);
-              });
-              return byDate.size ? Array.from(byDate.entries()).map(([date, daySlots]) => (
-                <div key={date} className="rounded-2xl border border-slate-800 bg-slate-950/50 p-4">
-                  <h4 className="mb-3 font-semibold text-white">{new Date(`${date}T00:00:00`).toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</h4>
-                  <div className="flex flex-wrap gap-2">
-                    {daySlots.map((slot) => {
-                      const occupied = state.bookings.some((booking) => booking.guideId === user.id && booking.date === slot.date && activeBookingStatuses.includes(booking.status) && booking.start < slot.end && slot.start < booking.end);
-                      return <div key={slot.id} className={`flex items-center gap-2 rounded-xl border px-3 py-2 ${occupied ? 'border-amber-500/30 bg-amber-500/5' : 'border-emerald-500/20 bg-emerald-500/5'}`}>
-                        <span className="text-sm text-white">{slot.start}–{slot.end}</span>
-                        <span className={`text-xs ${occupied ? 'text-amber-300' : 'text-emerald-300'}`}>{occupied ? 'Booked' : 'Open'}</span>
-                        <button type="button" disabled={occupied} onClick={() => handleRemoveAvailability(slot.id)} className="text-xs text-slate-400 hover:text-rose-300 disabled:opacity-40" aria-label={`Remove ${slot.start} slot`}>×</button>
-                      </div>;
-                    })}
-                  </div>
-                </div>
-              )) : <p className="rounded-xl border border-dashed border-slate-700 p-5 text-sm text-slate-400">No availability published for the upcoming week. Upload your timetable to generate blocks.</p>;
-            })()}
-          </div>
-        </section>
-      ) : null}
-      <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6"><div className="mb-5 flex items-center justify-between gap-3"><div><p className="text-xs uppercase tracking-[0.25em] text-sky-300">{canBook ? 'Your schedule' : 'Meeting management'}</p><h3 className="mt-2 text-2xl font-bold text-white">{canBook ? 'Your meeting requests' : 'Meeting request queue'}</h3></div><span className="rounded-full border border-slate-700 px-3 py-1 text-xs text-slate-300">{requests.length} total</span></div><div className="space-y-3">{requests.length ? requests.map((booking) => {const guideName = state.users.find((person) => person.id === booking.guideId)?.fullName ?? 'Faculty guide';const studentName = state.users.find((person) => person.id === booking.studentId)?.fullName ?? 'Student';const canReview = user.role !== 'student' && booking.status === 'pending';return <div key={booking.id} className="flex flex-col gap-4 rounded-2xl border border-slate-800 bg-slate-950/60 p-4 md:flex-row md:items-center md:justify-between"><div><div className="flex flex-wrap items-center gap-2"><p className="font-semibold text-white">{booking.purpose}</p><span className="rounded-full bg-slate-800 px-2 py-1 text-[10px] uppercase tracking-[0.18em] text-slate-300">{booking.status.replace('_', ' ')}</span></div><p className="mt-2 text-sm text-slate-300">{booking.date} · {booking.start}–{booking.end}</p><p className="mt-1 text-sm text-slate-400">{canBook ? `Guide: ${guideName}` : `Student: ${studentName}`}</p><p className="mt-2 text-sm text-slate-400">{booking.agenda}</p></div>{canReview ? <div className="flex shrink-0 gap-2"><button type="button" onClick={() => { updateBookingStatus(booking.id, 'confirmed'); refresh(); }} className="rounded-lg bg-emerald-500 px-3 py-2 text-xs font-medium text-slate-950">Approve</button><button type="button" onClick={() => { updateBookingStatus(booking.id, 'rejected'); refresh(); }} className="rounded-lg border border-slate-700 px-3 py-2 text-xs font-medium text-slate-200">Reject</button></div> : null}</div>;}) : <div className="rounded-2xl border border-dashed border-slate-700 p-6 text-sm text-slate-400">{canBook ? 'You have not sent any meeting requests yet.' : 'There are no meeting requests to review.'}</div>}</div></section>
     </div>
   );
 }
@@ -1905,123 +1315,125 @@ function DocumentsPage({ user }: { user: User; state: AppState; refresh: () => v
 }
 
 
-function ConferencePage({ state }: { state: AppState }) {
-  return (
-    <div className="space-y-8">
-      <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-        <div className="mb-5 flex items-center justify-between">
-          <div>
-            <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Publications</p>
-            <h3 className="mt-2 text-2xl font-bold text-white">Conference tracker</h3>
-          </div>
-          <div className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-300">Verified sources only</div>
-        </div>
+function TasksPage({ user }: { user: User; state: AppState; refresh: () => void }) {
+  const [groups, setGroups] = useState<any[]>([]);
+  const [groupId, setGroupId] = useState('');
+  const [tasks, setTasks] = useState<any[]>([]);
+  const [form, setForm] = useState({ title: '', description: '', dueDate: '', priority: 'medium' });
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [completingTaskId, setCompletingTaskId] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
 
-        <div className="space-y-4">
-          {state.conferences.map((conference) => (
-            <div key={conference.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
-              <div className="flex flex-col justify-between gap-3 md:flex-row">
-                <div>
-                  <p className="text-lg font-semibold text-white">{conference.name}</p>
-                  <p className="text-sm text-slate-400">{conference.topic} · {conference.date}</p>
-                </div>
-                <span className="rounded-full bg-sky-500/10 px-2 py-1 text-[10px] uppercase tracking-[0.2em] text-sky-300">{conference.status}</span>
-              </div>
-              <div className="mt-3 flex flex-wrap gap-3 text-sm text-slate-300">
-                <span>Deadline: {conference.deadline}</span>
-                <span>Fee: {conference.fee}</span>
-                <span>Source verified: {conference.verified ? 'yes' : 'pending'}</span>
-              </div>
-              <a href={conference.website} target="_blank" rel="noreferrer" className="mt-4 inline-flex items-center gap-2 text-sm text-sky-300 hover:text-sky-200">
-                Visit official page <ExternalLink className="h-4 w-4" />
-              </a>
-            </div>
-          ))}
-        </div>
-      </section>
-    </div>
-  );
-}
-
-function TasksPage({ user, state, refresh }: { user: User; state: AppState; refresh: () => void }) {
-  const group = state.groups.find((item) => item.memberIds.includes(user.id));
-  const groupMembers = group ? state.users.filter((member) => group.memberIds.includes(member.id)) : [user];
-  const [taskForm, setTaskForm] = useState({ title: '', assigneeId: user.id, dueDate: '2026-10-28', priority: 'medium', milestone: 'Prototype' });
-  const visibleTasks = group
-    ? state.tasks.filter((task) => task.groupId === group.id)
-    : state.tasks.filter((task) => task.assigneeId === user.id);
-
-  const handleSubmit = (event: React.FormEvent) => {
-    event.preventDefault();
-    createTask({
-      title: taskForm.title,
-      assigneeId: taskForm.assigneeId,
-      dueDate: taskForm.dueDate,
-      priority: taskForm.priority as 'low' | 'medium' | 'high',
-      milestone: taskForm.milestone,
-      groupId: group?.id ?? state.groups[0]?.id ?? 'g-edu-01',
-    });
-    refresh();
-    setTaskForm({ title: '', assigneeId: user.id, dueDate: '2026-10-28', priority: 'medium', milestone: 'Prototype' });
+  const loadGroupsAndTasks = async (selectedId?: string) => {
+    setLoading(true);
+    setError('');
+    try {
+      const { data: memberships, error: membershipError } = await supabase
+        .from('group_members').select('group_id').eq('user_id', user.id).eq('membership_role', user.role === 'faculty' ? 'guide' : 'student');
+      if (membershipError) throw membershipError;
+      const ids = [...new Set((memberships ?? []).map((membership) => membership.group_id))];
+      const { data: groupRows, error: groupError } = ids.length
+        ? await supabase.from('edi_groups').select('id, name').in('id', ids).order('created_at', { ascending: false })
+        : { data: [], error: null };
+      if (groupError) throw groupError;
+      const nextGroups = groupRows ?? [];
+      setGroups(nextGroups);
+      const activeGroupId = selectedId && ids.includes(selectedId) ? selectedId : nextGroups[0]?.id || '';
+      setGroupId(activeGroupId);
+      if (!activeGroupId) { setTasks([]); return; }
+      const { data: taskRows, error: taskError } = await supabase
+        .from('tasks')
+        .select('id, title, description, due_date, status, priority, created_at, completed_at, completed_by')
+        .eq('group_id', activeGroupId)
+        .order('due_date', { ascending: true });
+      if (taskError) throw taskError;
+      setTasks(taskRows ?? []);
+      if (createTaskDeadlineReminders(user.id, taskRows ?? [])) window.dispatchEvent(new Event('edubridge-notifications-updated'));
+    } catch (loadError) {
+      console.error('Could not load group tasks:', loadError);
+      setError(loadError instanceof Error ? loadError.message : 'Could not load group tasks.');
+    } finally {
+      setLoading(false);
+    }
   };
 
+  useEffect(() => { void loadGroupsAndTasks(); }, [user.id]);
+
+  const markTaskCompleted = async (taskId: string) => {
+    setCompletingTaskId(taskId);
+    setError('');
+    setNotice('');
+    try {
+      const { error: updateError } = await supabase.from('tasks')
+        .update({ status: 'done', completed_at: new Date().toISOString(), completed_by: user.id })
+        .eq('id', taskId)
+        .eq('group_id', groupId);
+      if (updateError) throw updateError;
+      setNotice('Task marked as completed for your group.');
+      await loadGroupsAndTasks(groupId);
+    } catch (updateError) {
+      console.error('Could not complete group task:', updateError);
+      setError(updateError instanceof Error ? updateError.message : 'Could not mark this task as completed.');
+    } finally {
+      setCompletingTaskId('');
+    }
+  };
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!groupId) { setError('Join a project group before adding a group task.'); return; }
+    setSaving(true); setError(''); setNotice('');
+    try {
+      const { error: insertError } = await supabase.from('tasks').insert({
+        group_id: groupId,
+        title: form.title.trim(),
+        description: form.description.trim(),
+        due_date: form.dueDate || null,
+        priority: form.priority,
+        status: 'todo',
+      });
+      if (insertError) throw insertError;
+      setForm({ title: '', description: '', dueDate: '', priority: 'medium' });
+      setNotice('Group task added.');
+      await loadGroupsAndTasks(groupId);
+    } catch (saveError) {
+      console.error('Could not save group task:', saveError);
+      setError(saveError instanceof Error ? saveError.message : 'Could not save the task. Check the tasks table migration and permissions.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const statuses = ['todo', 'done'];
   return (
     <div className="space-y-8">
       <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-        <h3 className="text-xl font-bold text-white">{group ? `${group.name} team task planner` : 'Task planner'}</h3>
-        <div className="mt-5 grid gap-4 lg:grid-cols-3">
-          {['todo', 'in_progress', 'review', 'done'].map((status) => (
-            <div key={status} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
-              <div className="mb-4 flex items-center justify-between">
-                <p className="font-semibold text-white">{status.replace('_', ' ')}</p>
-                <span className="text-xs text-slate-400">{visibleTasks.filter((task) => task.status === status).length}</span>
-              </div>
-              <div className="space-y-3">
-                {visibleTasks
-                  .filter((task) => task.status === status)
-                  .map((task) => (
-                    <div key={task.id} className="rounded-xl border border-slate-800 bg-slate-900 p-3">
-                      <p className="font-medium text-white">{task.title}</p>
-                      <p className="mt-1 text-xs text-slate-400">Due {task.dueDate}</p>
-                      <p className="mt-1 text-xs text-slate-400">Assigned to {groupMembers.find((member) => member.id === task.assigneeId)?.fullName ?? 'Team member'}</p>
-                    </div>
-                  ))}
-              </div>
-            </div>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div><h3 className="text-xl font-bold text-white">Group task board</h3><p className="mt-1 text-sm text-slate-400">Tasks are shared by everyone in the project group.</p></div>
+          {groups.length > 1 ? <select value={groupId} onChange={(event) => void loadGroupsAndTasks(event.target.value)} className="rounded-xl border border-slate-700 bg-slate-950 px-4 py-2 text-white">{groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}</select> : groups[0] ? <span className="text-sm text-slate-300">{groups[0].name}</span> : null}
         </div>
+        {error ? <p role="alert" className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">{error}</p> : null}
+        {notice ? <p role="status" className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-200">{notice}</p> : null}
+        {loading ? <p className="mt-6 text-sm text-slate-400">Loading group tasks…</p> : !groups.length ? <p className="mt-6 text-sm text-slate-400">Join a group to see and add shared tasks.</p> : <div className="mt-6 grid gap-4 lg:grid-cols-2">
+          {statuses.map((status) => {
+            const columnTasks = status === 'done' ? tasks.filter((task) => task.status === 'done') : tasks.filter((task) => task.status !== 'done');
+            return <div key={status} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4"><div className="mb-4 flex items-center justify-between"><p className="font-semibold text-white">{status === 'done' ? 'Done' : 'Pending'}</p><span className="text-xs text-slate-400">{columnTasks.length}</span></div><div className="space-y-3">{columnTasks.map((task) => <article key={task.id} className="rounded-xl border border-slate-800 bg-slate-900 p-3"><div className="flex items-start justify-between gap-2"><p className="font-medium text-white">{task.title}</p><span className="rounded-full bg-sky-500/15 px-2 py-1 text-[10px] font-semibold uppercase text-sky-200">{task.priority}</span></div>{task.description ? <p className="mt-2 text-sm text-slate-300">{task.description}</p> : null}<p className="mt-2 text-xs text-slate-400">Due {task.due_date || 'No deadline'}</p>{task.status === 'done' ? <p className="mt-2 text-xs font-medium text-emerald-300">Completed {task.completed_at ? new Date(task.completed_at).toLocaleString() : 'before completion tracking was added'}</p> : user.role === 'student' ? <button type="button" disabled={completingTaskId === task.id} onClick={() => void markTaskCompleted(task.id)} className="mt-3 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-emerald-950 hover:bg-emerald-400 disabled:opacity-50">{completingTaskId === task.id ? 'Saving…' : 'Mark completed'}</button> : <p className="mt-2 text-xs text-slate-400">Waiting for student completion</p>}</article>)}</div></div>;
+          })}
+        </div>}
       </section>
 
+      {!loading && groups.length > 0 ? <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6"><div className="mb-4 flex items-center justify-between"><div><h3 className="text-xl font-bold text-white">Task history</h3><p className="mt-1 text-sm text-slate-400">Review when each task was assigned and, if completed, when it was finished.</p></div><span className="text-sm text-slate-400">{tasks.length} total</span></div>{tasks.length ? <div className="space-y-3">{[...tasks].sort((a, b) => (b.created_at || '').localeCompare(a.created_at || '')).map((task) => <article key={task.id} className="rounded-xl border border-slate-800 bg-slate-950/60 p-4"><div className="flex flex-wrap items-start justify-between gap-3"><div><p className="font-semibold text-white">{task.title}</p><p className="mt-1 text-sm text-slate-300">{task.description || 'No description added.'}</p></div><span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${task.status === 'done' ? 'bg-emerald-100 text-emerald-900' : 'bg-amber-100 text-amber-900'}`}>{task.status === 'done' ? 'Completed' : 'Pending'}</span></div><div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-slate-400"><span>Assigned {task.created_at ? new Date(task.created_at).toLocaleString() : 'date unavailable'}</span><span>Deadline {task.due_date || 'not set'}</span>{task.status === 'done' ? <span>Completed {task.completed_at ? new Date(task.completed_at).toLocaleString() : 'date unavailable'}</span> : null}</div></article>)}</div> : <p className="text-sm text-slate-400">Tasks will appear here as your group adds them.</p>}</section> : null}
+
       <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-        <h3 className="text-xl font-bold text-white">Create task</h3>
+        <h3 className="text-xl font-bold text-white">Add a group task</h3>
         <form onSubmit={handleSubmit} className="mt-5 grid gap-4 md:grid-cols-2">
-          <div className="md:col-span-2">
-            <label className="mb-2 block text-sm text-slate-300">Task title</label>
-            <input value={taskForm.title} onChange={(event) => setTaskForm({ ...taskForm, title: event.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" />
-          </div>
-          <div>
-            <label className="mb-2 block text-sm text-slate-300">Due date</label>
-            <input value={taskForm.dueDate} type="date" onChange={(event) => setTaskForm({ ...taskForm, dueDate: event.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" />
-          </div>
-          <div>
-            <label className="mb-2 block text-sm text-slate-300">Assign to teammate</label>
-            <select value={taskForm.assigneeId} onChange={(event) => setTaskForm({ ...taskForm, assigneeId: event.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white">
-              {groupMembers.map((member) => <option key={member.id} value={member.id}>{member.fullName}</option>)}
-            </select>
-          </div>
-          <div>
-            <label className="mb-2 block text-sm text-slate-300">Priority</label>
-            <select value={taskForm.priority} onChange={(event) => setTaskForm({ ...taskForm, priority: event.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white">
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-            </select>
-          </div>
-          <div className="md:col-span-2">
-            <label className="mb-2 block text-sm text-slate-300">Milestone</label>
-            <input value={taskForm.milestone} onChange={(event) => setTaskForm({ ...taskForm, milestone: event.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" />
-          </div>
-          <button type="submit" className="md:col-span-2 rounded-xl bg-sky-500 px-4 py-3 font-semibold text-slate-950 hover:bg-sky-400">Add task</button>
+          <div className="md:col-span-2"><label className="mb-2 block text-sm text-slate-300">Task title</label><input required maxLength={160} value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" /></div>
+          <div className="md:col-span-2"><label className="mb-2 block text-sm text-slate-300">Description</label><textarea required rows={4} value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} placeholder="Describe the work agreed on in your review" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white placeholder:text-slate-500" /></div>
+          <div><label className="mb-2 block text-sm text-slate-300">Due date</label><input required type="date" min={new Date().toISOString().slice(0, 10)} value={form.dueDate} onChange={(event) => setForm({ ...form, dueDate: event.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" /></div>
+          <div><label className="mb-2 block text-sm text-slate-300">Priority</label><select value={form.priority} onChange={(event) => setForm({ ...form, priority: event.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></div>
+          <button disabled={saving || !groups.length} type="submit" className="md:col-span-2 rounded-xl bg-sky-500 px-4 py-3 font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50">{saving ? 'Saving…' : 'Add group task'}</button>
         </form>
       </section>
     </div>
@@ -2031,21 +1443,25 @@ function TasksPage({ user, state, refresh }: { user: User; state: AppState; refr
 function MeetingsPage({ user }: { user: User; state: AppState }) {
   const [bookings, setBookings] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
 
   useEffect(() => {
     if (!supabase) { setLoading(false); return; }
     const fetchBookings = async () => {
       setLoading(true);
+      setError('');
       try {
         const col = user.role === 'faculty' ? 'guide_id' : 'student_id';
-        const { data } = await supabase
+        const { data, error: bookingsError } = await supabase
           .from('bookings')
           .select('*')
           .eq(col, user.id)
           .order('date', { ascending: false });
+        if (bookingsError) throw bookingsError;
         setBookings(data ?? []);
       } catch (err) {
         console.error('MeetingsPage fetch error:', err);
+        setError(err instanceof Error ? err.message : 'Could not load meeting history.');
       } finally {
         setLoading(false);
       }
@@ -2074,6 +1490,8 @@ function MeetingsPage({ user }: { user: User; state: AppState }) {
           <span className="rounded-full border border-slate-700 px-3 py-1 text-xs text-slate-300">{bookings.length} total</span>
         </div>
 
+        {error ? <p role="alert" className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">{error}</p> : null}
+
         {loading ? (
           <div className="space-y-3">
             {[1, 2].map((n) => (
@@ -2093,8 +1511,10 @@ function MeetingsPage({ user }: { user: User; state: AppState }) {
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <p className="font-semibold text-white">{b.purpose ?? 'Meeting'}</p>
+                    <p className="mt-1 text-xs text-slate-500">{user.role === 'student' ? 'You requested this meeting' : 'Student requested this meeting'}{b.created_at ? ` · ${new Date(b.created_at).toLocaleDateString()}` : ''}</p>
                     <p className="mt-1 text-sm text-slate-400">{b.date} · {b.start}–{b.end}</p>
                     {b.agenda && <p className="mt-2 text-sm text-slate-300">{b.agenda}</p>}
+                    <div className="mt-3 rounded-xl border border-slate-800 bg-slate-900/50 p-3"><p className="text-xs font-semibold uppercase tracking-wide text-slate-400">{b.guide_response ? 'Guide’s reply' : 'Request status'}</p><p className="mt-1 text-sm text-slate-200">{b.guide_response || (b.status === 'pending' ? 'Meeting requested. Waiting for a reply.' : b.status === 'confirmed' ? 'The guide confirmed this meeting.' : b.status === 'rejected' ? 'The guide declined this request.' : `Request ${String(b.status).replace(/_/g, ' ')}.`)}</p></div>
                   </div>
                   <span className={`shrink-0 rounded-full px-2 py-1 text-[10px] uppercase tracking-[0.15em] ${statusBadge(b.status)}`}>{b.status?.replace(/_/g, ' ')}</span>
                 </div>
