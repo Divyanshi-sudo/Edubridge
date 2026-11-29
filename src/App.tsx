@@ -596,6 +596,7 @@ function DashboardShell({
         { label: 'Tasks', path: '/tasks', icon: ClipboardList },
         { label: 'Meetings', path: '/meetings', icon: NotebookPen },
         { label: 'Messages', path: '/messages', icon: MessageSquareText },
+        { label: 'Announcements', path: '/announcements', icon: MessageSquareText },
         { label: 'Notifications', path: '/notifications', icon: Bell },
         ];
     }
@@ -1935,6 +1936,47 @@ function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; ref
   const [body, setBody] = useState('');
   const [posting, setPosting] = useState(false);
   const [postError, setPostError] = useState('');
+  const [deleteError, setDeleteError] = useState('');
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [groups, setGroups] = useState<any[]>([]);
+  const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    const fetchGroups = async () => {
+      if (!supabase || user.role !== 'faculty') return;
+
+      const { data: memberships, error: membershipError } = await supabase
+        .from('group_members')
+        .select('group_id')
+        .eq('user_id', user.id)
+        .eq('membership_role', 'guide');
+
+      if (membershipError) {
+        console.error('Could not load guided groups:', membershipError);
+        return;
+      }
+
+      const groupIds = (memberships ?? []).map((row: any) => row.group_id);
+      if (!groupIds.length) {
+        setGroups([]);
+        return;
+      }
+
+      const { data: groupRows, error: groupsError } = await supabase
+        .from('edi_groups')
+        .select('id, name')
+        .in('id', groupIds);
+
+      if (groupsError) {
+        console.error('Could not load group details:', groupsError);
+        return;
+      }
+
+      setGroups(groupRows ?? []);
+    };
+
+    void fetchGroups();
+  }, [user.id, user.role]);
 
   const fetchAnnouncements = async () => {
     if (!supabase) { setLoading(false); return; }
@@ -1954,24 +1996,95 @@ function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; ref
 
   useEffect(() => { fetchAnnouncements(); }, []);
 
+  const deleteAnnouncement = async (announcement: any) => {
+    const confirmed = window.confirm(
+      `Delete "${announcement.title}"? This action cannot be undone.`
+    );
+    if (!confirmed) return;
+
+    if (!supabase) {
+      setDeleteError('Cannot delete announcements because Supabase is unavailable.');
+      return;
+    }
+
+    setDeletingId(announcement.id);
+    setDeleteError('');
+
+    try {
+      // Remove group links first, while the parent announcement still exists.
+      const { error: linksError } = await supabase
+        .from('announcement_groups')
+        .delete()
+        .eq('announcement_id', announcement.id);
+
+      if (linksError) throw linksError;
+
+      const { error: announcementError } = await supabase
+        .from('announcements')
+        .delete()
+        .eq('id', announcement.id);
+
+      if (announcementError) throw announcementError;
+
+      setAnnouncements((current) =>
+        current.filter((item) => item.id !== announcement.id)
+      );
+    } catch (err: any) {
+      setDeleteError(err.message ?? 'Failed to delete announcement.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!body.trim()) return;
+
+    if (user.role === 'faculty' && selectedGroupIds.length === 0) {
+      setPostError('Please select at least one group for this announcement.');
+      return;
+    }
+
     setPosting(true);
     setPostError('');
     try {
       if (supabase) {
-        const { error: insertErr } = await supabase.from('announcements').insert({
-          title: body.trim().slice(0, 80),
-          body: body.trim(),
-          created_by: user.id,
-        });
+        const { data: announcement, error: insertErr } = await supabase
+          .from('announcements')
+          .insert({
+            title: body.trim().slice(0, 80),
+            body: body.trim(),
+            created_by: user.id,
+            group_id: null,
+          })
+          .select('id')
+          .single();
+
         if (insertErr) throw insertErr;
+
+        if (user.role === 'faculty') {
+          const targets = selectedGroupIds.map((groupId) => ({
+            announcement_id: announcement.id,
+            group_id: groupId,
+          }));
+
+          const { error: targetErr } = await supabase
+            .from('announcement_groups')
+            .insert(targets);
+
+          if (targetErr) {
+            throw new Error(
+              `The announcement was created, but its group targeting failed: ${targetErr.message}`
+            );
+          }
+        }
       } else {
         createAnnouncement(body.trim());
         refresh();
       }
+
       setBody('');
+      setSelectedGroupIds([]);
       await fetchAnnouncements();
     } catch (err: any) {
       setPostError(err.message ?? 'Failed to publish.');
@@ -1987,6 +2100,11 @@ function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; ref
           <h3 className="text-xl font-bold text-white">Announcements</h3>
           <span className="rounded-full border border-slate-700 px-3 py-1 text-xs text-slate-300">{announcements.length} total</span>
         </div>
+        {deleteError && (
+          <p className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">
+            Could not delete announcement: {deleteError}
+          </p>
+        )}
         {loading ? (
           <div className="space-y-3">
             {[1, 2].map((n) => <div key={n} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4 animate-pulse h-20" />)}
@@ -1995,17 +2113,37 @@ function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; ref
           <div className="flex flex-col items-center justify-center py-12 text-center">
             <Bell className="mb-3 h-10 w-10 text-slate-600" />
             <p className="text-slate-400">No announcements yet.</p>
-            <p className="mt-1 text-xs text-slate-500">Faculty can publish announcements for their groups here.</p>
+            <p className="mt-1 text-xs text-slate-500">{user.role === 'student' ? 'Announcements shared with your groups will appear here.' : 'Faculty can publish announcements for their groups here.'}</p>
           </div>
         ) : (
           <div className="mt-5 space-y-4">
-            {announcements.map((announcement: any) => (
-              <div key={announcement.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
-                <p className="text-lg font-semibold text-white">{announcement.title}</p>
-                <p className="mt-2 text-sm text-slate-300">{announcement.body}</p>
-                <p className="mt-3 text-xs text-slate-400">{announcement.created_at ? new Date(announcement.created_at).toLocaleString() : ''}</p>
-              </div>
-            ))}
+            {announcements.map((announcement: any) => {
+              const canDelete =
+                user.role === 'admin' ||
+                (user.role === 'faculty' && announcement.created_by === user.id);
+
+              return (
+                <div key={announcement.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="min-w-0">
+                      <p className="text-lg font-semibold text-white">{announcement.title}</p>
+                      <p className="mt-2 whitespace-pre-wrap text-sm text-slate-300">{announcement.body}</p>
+                      <p className="mt-3 text-xs text-slate-400">{announcement.created_at ? new Date(announcement.created_at).toLocaleString() : ''}</p>
+                    </div>
+                    {canDelete && (
+                      <button
+                        type="button"
+                        onClick={() => void deleteAnnouncement(announcement)}
+                        disabled={deletingId === announcement.id}
+                        className="shrink-0 rounded-lg border border-rose-500/40 px-3 py-2 text-sm text-rose-300 hover:bg-rose-500/10 disabled:opacity-50"
+                      >
+                        {deletingId === announcement.id ? 'Deleting…' : 'Delete'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
@@ -2015,6 +2153,53 @@ function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; ref
           <h3 className="text-xl font-bold text-white">Publish announcement</h3>
           <form onSubmit={submit} className="mt-5 space-y-4">
             <textarea value={body} onChange={(event) => setBody(event.target.value)} rows={4} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" placeholder="Share institutional guidance, review reminders, or policy updates." />
+
+            {user.role === 'faculty' && (
+              <div className="rounded-xl border border-slate-700 bg-slate-950/60 p-4">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                  <p className="font-medium text-white">Send to groups</p>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedGroupIds(
+                      selectedGroupIds.length === groups.length
+                        ? []
+                        : groups.map((group) => group.id)
+                    )}
+                    disabled={groups.length === 0}
+                    className="text-sm text-sky-300 hover:text-sky-200 disabled:opacity-50"
+                  >
+                    {groups.length > 0 && selectedGroupIds.length === groups.length
+                      ? 'Clear selection'
+                      : 'Select all groups'}
+                  </button>
+                </div>
+
+                {groups.length === 0 ? (
+                  <p className="text-sm text-slate-400">
+                    No supervised groups were found for your account.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {groups.map((group) => (
+                      <label key={group.id} className="flex cursor-pointer items-center gap-3 text-sm text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={selectedGroupIds.includes(group.id)}
+                          onChange={(event) => setSelectedGroupIds((current) =>
+                            event.target.checked
+                              ? [...current, group.id]
+                              : current.filter((id) => id !== group.id)
+                          )}
+                          className="h-4 w-4 accent-sky-500"
+                        />
+                        {group.name}
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {postError && <p className="text-sm text-red-400">{postError}</p>}
             <button type="submit" disabled={posting} className="rounded-xl bg-sky-500 px-4 py-3 font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50">{posting ? 'Publishing…' : 'Publish'}</button>
           </form>
