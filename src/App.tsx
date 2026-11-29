@@ -1534,89 +1534,270 @@ for (let offset = 0; offset < 6; offset++) {
     </div>
   );
 }
-function DocumentsPage({ user, state, refresh }: { user: User; state: AppState; refresh: () => void }) {
-  const [draft, setDraft] = useState({ title: 'Project charter', category: 'Project Proposal', description: 'Latest milestone submission and review notes.' });
 
-  const addDocument = (event: React.FormEvent) => {
+function DocumentsPage({ user }: { user: User; state: AppState; refresh: () => void }) {
+  const [groupId, setGroupId] = useState('');
+  const [documents, setDocuments] = useState<any[]>([]);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [uploading, setUploading] = useState(false);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+
+  const loadDocuments = async () => {
+    setLoading(true);
+    setError('');
+
+    try {
+      const { data: authData, error: authError } =
+        await supabase.auth.getUser();
+
+      if (authError) throw authError;
+
+      const authUserId = authData.user?.id;
+      if (!authUserId || authUserId !== user.id) {
+        throw new Error('Please log in again.');
+      }
+
+      const { data: membership, error: membershipError } =
+        await supabase
+          .from('group_members')
+          .select('group_id, membership_role')
+          .eq('user_id', authUserId)
+          .in('membership_role', ['student', 'guide'])
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+      if (membershipError) throw membershipError;
+
+      if (!membership) {
+        setGroupId('');
+        setDocuments([]);
+        return;
+      }
+
+      setGroupId(membership.group_id);
+
+      const { data, error: documentsError } = await supabase
+        .from('edi_group_documents')
+        .select('*')
+        .eq('group_id', membership.group_id)
+        .order('created_at', { ascending: false });
+
+      if (documentsError) throw documentsError;
+
+      setDocuments(data || []);
+    } catch (err: any) {
+      console.error('Document loading error:', err);
+      setError(err.message || 'Unable to load documents.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadDocuments();
+  }, [user.id]);
+
+  const uploadDocument = async (event: React.FormEvent) => {
     event.preventDefault();
 
-    const next = {
-      id: `d-${Date.now()}`,
-      groupId: state.groups[0]?.id ?? 'g-edu-01',
-      title: draft.title,
-      category: draft.category,
-      uploadedBy: user.id,
-      size: '1.2 MB',
-      updatedAt: new Date().toISOString().slice(0, 10),
-      status: 'submitted' as const,
-      description: draft.description,
-    };
+    setError('');
+    setMessage('');
 
-    state.documents.unshift(next);
-    saveState(state);
-    refresh();
-    setDraft({ title: '', category: 'Project Proposal', description: '' });
+    if (!selectedFile) {
+      setError('Please select a file first.');
+      return;
+    }
+
+    if (!groupId) {
+      setError('You are not assigned to a group.');
+      return;
+    }
+
+    if (user.role !== 'student') {
+      setError('Only students can upload group documents.');
+      return;
+    }
+
+    setUploading(true);
+
+    const safeName = selectedFile.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const filePath = `${groupId}/${crypto.randomUUID()}-${safeName}`;
+
+    try {
+      const { data: authData, error: authError } =
+        await supabase.auth.getUser();
+
+      if (authError) throw authError;
+
+      const authUserId = authData.user?.id;
+      if (!authUserId || authUserId !== user.id) {
+        throw new Error('Your session is invalid. Please log in again.');
+      }
+
+      // Upload the actual file to private Supabase Storage.
+      const { error: storageError } = await supabase.storage
+        .from('group-documents')
+        .upload(filePath, selectedFile);
+
+      if (storageError) throw storageError;
+
+      // Save the file details in the database.
+      const { error: databaseError } = await supabase
+        .from('edi_group_documents')
+        .insert({
+          group_id: groupId,
+          uploaded_by: authUserId,
+          file_name: selectedFile.name,
+          file_path: filePath,
+          file_type: selectedFile.type || 'application/octet-stream',
+          file_size: selectedFile.size,
+        });
+
+      if (databaseError) {
+        await supabase.storage
+          .from('group-documents')
+          .remove([filePath]);
+
+        throw databaseError;
+      }
+
+      setSelectedFile(null);
+      setMessage('Document uploaded successfully!');
+      await loadDocuments();
+    } catch (err: any) {
+      console.error('Document upload error:', err);
+      setError(err.message || 'Document upload failed.');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const openDocument = async (filePath: string) => {
+    try {
+      const { data, error: urlError } = await supabase.storage
+        .from('group-documents')
+        .createSignedUrl(filePath, 60);
+
+      if (urlError) throw urlError;
+
+      window.open(data.signedUrl, '_blank', 'noopener,noreferrer');
+    } catch (err: any) {
+      setError(err.message || 'Unable to open this document.');
+    }
   };
 
   return (
     <div className="space-y-8">
       <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-        <div className="mb-4 flex items-center justify-between">
+        <div className="flex items-center justify-between gap-3">
           <div>
-            <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Repository</p>
-            <h3 className="mt-2 text-2xl font-bold text-white">Project documents</h3>
+            <p className="text-xs uppercase tracking-widest text-sky-300">
+              Group repository
+            </p>
+            <h3 className="mt-2 text-2xl font-bold text-white">
+              Project documents
+            </h3>
           </div>
-          <div className="inline-flex items-center gap-2 rounded-full border border-slate-700 px-3 py-1.5 text-xs text-slate-300">
-            <FileUp className="h-4 w-4" />
-            Private storage
-          </div>
+          <button
+            type="button"
+            onClick={() => void loadDocuments()}
+            className="rounded-xl border border-slate-700 px-4 py-2 text-sm text-white"
+          >
+            Refresh
+          </button>
         </div>
 
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {state.documents.map((document) => (
-            <div key={document.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
-              <div className="flex items-center justify-between">
-                <p className="font-semibold text-white">{document.title}</p>
-                <span className="rounded-full bg-slate-800 px-2 py-1 text-[10px] text-slate-300">{document.status}</span>
+        {loading ? (
+          <p className="mt-5 text-slate-400">Loading documents...</p>
+        ) : !groupId ? (
+          <p className="mt-5 text-slate-400">
+            You are not currently assigned to a group.
+          </p>
+        ) : documents.length === 0 ? (
+          <p className="mt-5 text-slate-400">
+            No documents have been uploaded to this group yet.
+          </p>
+        ) : (
+          <div className="mt-6 space-y-3">
+            {documents.map((doc) => (
+              <div
+                key={doc.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-700 bg-slate-950 p-4"
+              >
+                <div>
+                  <p className="font-semibold text-white">
+                    {doc.file_name}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    {(doc.file_size / 1024).toFixed(1)} KB ·{' '}
+                    {new Date(doc.created_at).toLocaleString()}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void openDocument(doc.file_path)}
+                  className="rounded-lg bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950"
+                >
+                  Open document
+                </button>
               </div>
-              <p className="mt-2 text-sm text-slate-400">{document.category}</p>
-              <p className="mt-2 text-sm text-slate-300">{document.description}</p>
-              <div className="mt-4 flex items-center justify-between text-xs text-slate-400">
-                <span>{document.size}</span>
-                <span>{document.updatedAt}</span>
-              </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </section>
 
-      <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-        <h3 className="text-xl font-bold text-white">Upload new document</h3>
-        <form onSubmit={addDocument} className="mt-5 grid gap-4 md:grid-cols-2">
-          <div>
-            <label className="mb-2 block text-sm text-slate-300">Title</label>
-            <input value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" />
-          </div>
-          <div>
-            <label className="mb-2 block text-sm text-slate-300">Category</label>
-            <select value={draft.category} onChange={(event) => setDraft({ ...draft, category: event.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white">
-              <option>Project Proposal</option>
-              <option>Literature Review</option>
-              <option>Methodology</option>
-              <option>Presentation</option>
-              <option>Final Report</option>
-            </select>
-          </div>
-          <div className="md:col-span-2">
-            <label className="mb-2 block text-sm text-slate-300">Description</label>
-            <textarea value={draft.description} onChange={(event) => setDraft({ ...draft, description: event.target.value })} rows={4} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white" />
-          </div>
-          <button type="submit" className="md:col-span-2 rounded-xl bg-sky-500 px-4 py-3 font-medium text-slate-950 hover:bg-sky-400">Save document metadata</button>
-        </form>
-      </section>
+      {user.role === 'student' && (
+        <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
+          <h3 className="text-xl font-bold text-white">
+            Upload new document
+          </h3>
+
+          <form onSubmit={uploadDocument} className="mt-5 space-y-4">
+            <input
+              type="file"
+              onChange={(event) =>
+                setSelectedFile(event.target.files?.[0] || null)
+              }
+              className="block w-full text-sm text-slate-300"
+              disabled={uploading}
+            />
+
+            {selectedFile && (
+              <p className="text-sm text-slate-400">
+                Selected: {selectedFile.name}
+              </p>
+            )}
+
+            {error && (
+              <p className="text-sm text-rose-300">{error}</p>
+            )}
+
+            {message && (
+              <p className="text-sm text-emerald-300">{message}</p>
+            )}
+
+            <button
+              type="submit"
+              disabled={uploading || !selectedFile || !groupId}
+              className="rounded-xl bg-sky-500 px-5 py-3 font-semibold text-slate-950 disabled:opacity-50"
+            >
+              {uploading ? 'Uploading...' : 'Upload document'}
+            </button>
+          </form>
+        </section>
+      )}
+
+      {error && user.role !== 'student' && (
+        <p className="text-sm text-rose-300">{error}</p>
+      )}
     </div>
   );
 }
+
 
 function ResearchPage({ user, state }: { user: User; state: AppState }) {
   return (
@@ -2099,6 +2280,21 @@ function GroupsPage({ user }: { user: User; state: AppState; refresh: () => void
         .select('id, join_code')
         .single();
       if (insertError) throw insertError;
+      const { error: memberInsertError } = await supabase
+  .from('group_members')
+  .upsert(
+    {
+      group_id: createdGroup.id,
+      user_id: authUserId,
+      membership_role: 'student',
+    },
+    {
+      onConflict: 'group_id,user_id',
+      ignoreDuplicates: true,
+    }
+  );
+
+if (memberInsertError) throw memberInsertError;
       setCreateNotice(`Group "${form.name.trim()}" created successfully. Share code ${createdGroup.join_code} with your faculty guide.`);
       setForm({ name: '', projectTitle: '', abstract: '', semester: '' });
       await loadMyGroup();
@@ -2111,147 +2307,254 @@ function GroupsPage({ user }: { user: User; state: AppState; refresh: () => void
     }
   };
 
-  const joinGroup = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setJoinError('');
-    setJoinNotice('');
-    const normalizedCode = joinCode.trim().toUpperCase();
-    if (!normalizedCode) {
-      setJoinError('Enter the group code shared by your student team.');
-      return;
+  
+const joinGroup = async (event: React.FormEvent) => {
+  event.preventDefault();
+  setJoinError('');
+  setJoinNotice('');
+
+  const normalizedCode = joinCode.trim().toUpperCase();
+
+  if (!normalizedCode) {
+    setJoinError('Please enter a group code.');
+    return;
+  }
+
+  setJoining(true);
+
+  try {
+    const { data: authData, error: authError } = await supabase.auth.getUser();
+
+    if (authError) throw authError;
+
+    if (!authData.user || authData.user.id !== user.id) {
+      throw new Error(
+        'Your Supabase session does not match this account. Please log out and log in again.'
+      );
     }
 
-    setJoining(true);
-    try {
-      const { data: authData, error: authError } = await supabase.auth.getUser();
-      if (authError) throw authError;
-      if (!authData.user || authData.user.id !== user.id) {
-        throw new Error('Your Supabase session does not match this account. Please log out and log in again.');
-      }
+    // Students use the new student-only SQL function.
+    // Faculty continue using the existing faculty invitation function.
+    const { data, error: rpcError } =
+      user.role === 'student'
+        ? await supabase.rpc('join_group_with_code', {
+            p_join_code: normalizedCode,
+          })
+        : await supabase.rpc('join_edi_group_with_code', {
+            p_code: normalizedCode,
+          });
 
-      const { data, error: joinError } = await supabase.rpc('join_edi_group_with_code', {
-        p_code: normalizedCode,
-      });
-      if (joinError) throw joinError;
-      const joinedGroup = Array.isArray(data) ? data[0] : data;
-      setJoinCode('');
-      setJoinNotice(`You joined ${joinedGroup?.joined_group_name || 'the student group'} as its faculty guide.`);
-      await loadMyGroup();
-    } catch (joinErr: any) {
-      console.error('Join group error:', joinErr);
-      const detailedMessage = joinErr?.message || joinErr?.details || joinErr?.hint || joinErr?.error_description;
-      setJoinError(detailedMessage ? String(detailedMessage) : 'Unable to join this group. Check the browser console for details.');
-    } finally {
-      setJoining(false);
-    }
-  };
+    if (rpcError) throw rpcError;
 
-  const copyJoinCode = async () => {
-    setCopyError('');
-    try {
-      await navigator.clipboard.writeText(group.join_code);
-    } catch (clipboardError) {
-      console.error('Could not copy group code:', clipboardError);
-      setCopyError('Clipboard access is unavailable. Select and copy the code manually.');
-    }
-  };
+    const joinedGroup = Array.isArray(data) ? data[0] : data;
 
-  const isLeader = group?.leader_id === user.id;
-  const studentMembers = members.filter((member) => member.membership_role === 'student');
-  const leader = members.find((member) => member.user_id === group?.leader_id);
+    setJoinCode('');
+
+    setJoinNotice(
+      user.role === 'student'
+        ? `You successfully joined ${joinedGroup?.joined_group_name || 'the group'} as a student member!`
+        : `You successfully joined ${joinedGroup?.joined_group_name || 'the group'} as its faculty guide!`
+    );
+
+    await loadMyGroup();
+  } catch (joinErr: any) {
+    console.error('Join group error:', joinErr);
+
+    const detailedMessage =
+      joinErr?.message ||
+      joinErr?.details ||
+      joinErr?.hint ||
+      joinErr?.error_description;
+
+    setJoinError(
+      detailedMessage || 'Unable to join this group. Please check the group code.'
+    );
+  } finally {
+    setJoining(false);
+  }
+};
+
 
   return (
     <div className="space-y-8">
-      <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Groups · Supabase connected</p>
-            <h3 className="mt-2 text-2xl font-bold text-white">My academic team</h3>
-            <p className="mt-2 text-sm text-slate-400">{user.role === 'faculty' ? 'Join your students’ group with their invite code.' : 'Your group and membership are loaded from the database.'}</p>
-          </div>
-          <button type="button" onClick={() => void loadMyGroup()} disabled={loading} className="rounded-full border border-slate-700 px-4 py-2 text-sm text-slate-300 hover:border-sky-500 hover:text-sky-300 disabled:opacity-50">
-            {loading ? 'Loading…' : 'Refresh'}
-          </button>
-        </div>
-        {loading ? (
-          <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-8 text-center text-slate-400">Loading your group…</div>
-        ) : error ? (
-          <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-5 text-sm text-rose-200"><p className="font-semibold">We couldn't load your group.</p><p className="mt-2">{error}</p><button type="button" onClick={() => void loadMyGroup()} className="mt-4 rounded-lg border border-rose-400/30 px-3 py-2 hover:bg-rose-500/10">Try again</button></div>
-        ) : !group ? (
-          <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-8 text-center">
-            <Users className="mx-auto h-10 w-10 text-sky-300" />
-            <h4 className="mt-4 text-lg font-semibold text-white">You're not in a group yet</h4>
-            <p className="mt-2 text-sm text-slate-400">{user.role === 'faculty' ? 'Enter the code shared by your student team to connect to their group.' : 'Create your team below or accept an invitation when you receive one.'}</p>
-          </div>
-        ) : (
-          <div className="grid gap-5 lg:grid-cols-[1.2fr_0.8fr]">
-            <div className="rounded-2xl border border-sky-500/20 bg-sky-500/5 p-5">
-              <div className="flex flex-wrap items-center justify-between gap-3"><span className="rounded-full bg-sky-500/10 px-3 py-1 text-xs uppercase tracking-[0.18em] text-sky-300">{group.status || 'Active'}</span><span className="rounded-full border border-slate-700 px-3 py-1 text-xs text-slate-300">{studentMembers.length}/6 students</span></div>
-              <h4 className="mt-4 text-2xl font-bold text-white">{group.name}</h4><p className="mt-2 text-lg text-sky-200">{group.project_title || 'Project title not added yet'}</p><p className="mt-4 text-sm leading-6 text-slate-300">{group.abstract || 'Your group has not added a project abstract yet.'}</p>
-              <div className="mt-5 flex flex-wrap gap-2 text-xs text-slate-400">{group.semester ? <span className="rounded-full border border-slate-700 px-3 py-1">Semester: {group.semester}</span> : null}{isLeader ? <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-emerald-300">You are the group leader</span> : null}</div>
-              {user.role === 'student' && isLeader ? (
-                <div className="mt-5 rounded-xl border border-sky-500/20 bg-slate-950/50 p-4">
-                  <p className="text-sm font-semibold text-white">Invite your faculty guide</p>
-                  <p className="mt-1 text-xs text-slate-400">Share this code with your teacher. They can enter it from their own faculty account.</p>
-                  <div className="mt-3 flex flex-wrap items-center gap-3">
-                    <code className="rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 font-mono text-lg tracking-[0.2em] text-sky-200">{group.join_code || 'Code unavailable'}</code>
-                    <button type="button" onClick={() => void copyJoinCode()} disabled={!group.join_code} className="inline-flex items-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-200 hover:border-sky-500 disabled:opacity-50">
-                      <Copy className="h-4 w-4" /> Copy code
-                    </button>
-                  </div>
-                  {copyError ? <p className="mt-2 text-xs text-rose-300">{copyError}</p> : null}
-                </div>
-              ) : null}
-            </div>
-            <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-5"><h4 className="font-semibold text-white">Team details</h4><div className="mt-4 space-y-3 text-sm">
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 px-3 py-3"><span className="text-slate-400">Group leader</span><span className="text-right font-medium text-white">{leader?.profile?.full_name || (isLeader ? user.fullName : 'Not found')}</span></div>
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 px-3 py-3"><span className="text-slate-400">Students</span><span className="font-medium text-white">{studentMembers.length} / 6</span></div>
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 px-3 py-3"><span className="text-slate-400">Faculty guide</span><span className="font-medium text-white">{members.filter((member) => member.membership_role === 'guide').map((member) => member.profile?.full_name || 'Faculty').join(', ') || 'Not assigned'}</span></div>
-            </div></div>
-          </div>
-        )}
-      </section>
+      {error && (
+        <p className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">
+          {error}
+        </p>
+      )}
 
-      {!loading && !error && !group && user.role === 'student' ? (
+      {user.role === 'student' && !group && (
         <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-          <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Create a team</p><h3 className="mt-2 text-2xl font-bold text-white">Start your EDI project group</h3><p className="mt-2 text-sm text-slate-400">You will automatically become the group leader. You can invite students after creating the team.</p>
-          {createError ? <div className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">{createError}</div> : null}
-          {createNotice ? <div className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-200">{createNotice}</div> : null}
-          <form onSubmit={createGroup} className="mt-5 grid gap-4 md:grid-cols-2">
-            <div><label className="mb-2 block text-sm text-slate-300">Group name *</label><input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Team Innovators" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-sky-500" /></div>
-            <div><label className="mb-2 block text-sm text-slate-300">Project title *</label><input value={form.projectTitle} onChange={(e) => setForm({ ...form, projectTitle: e.target.value })} placeholder="Your EDI project title" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-sky-500" /></div>
-            <div><label className="mb-2 block text-sm text-slate-300">Semester *</label><input value={form.semester} onChange={(e) => setForm({ ...form, semester: e.target.value })} placeholder="e.g. 2026-27 Semester 1" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-sky-500" /></div>
-            <div className="md:col-span-2"><label className="mb-2 block text-sm text-slate-300">Project abstract (optional)</label><textarea value={form.abstract} onChange={(e) => setForm({ ...form, abstract: e.target.value })} rows={3} placeholder="Briefly describe your project idea…" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-sky-500" /></div>
-            <div className="md:col-span-2"><button type="submit" disabled={creating} className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-5 py-3 font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-60"><Plus className="h-4 w-4" />{creating ? 'Creating group…' : 'Create group'}</button></div>
-          </form>
-        </section>
-      ) : null}
+          <h3 className="text-xl font-bold text-white">Create a new group</h3>
 
-      {user.role === 'faculty' ? (
-        <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-          <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Connect to a student team</p>
-          <h3 className="mt-2 text-2xl font-bold text-white">Join a group with a code</h3>
-          <p className="mt-2 text-sm text-slate-400">Ask the group leader for their invite code. Joining links your faculty account to the same group and its members.</p>
-          {joinError ? <div role="alert" className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">{joinError}</div> : null}
-          {joinNotice ? <div role="status" className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-200">{joinNotice}</div> : null}
-          <form onSubmit={joinGroup} className="mt-5 flex flex-col gap-3 sm:flex-row">
-            <label className="sr-only" htmlFor="faculty-group-code">Student group invite code</label>
-            <input id="faculty-group-code" value={joinCode} onChange={(event) => setJoinCode(event.target.value)} autoCapitalize="characters" autoComplete="off" maxLength={32} placeholder="Enter group code" className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 font-mono uppercase tracking-wider text-white outline-none focus:border-sky-500" />
-            <button type="submit" disabled={joining || !joinCode.trim()} className="inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 px-5 py-3 font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-60">
-              <Users className="h-4 w-4" />{joining ? 'Joining group…' : 'Join group'}
+          <form onSubmit={createGroup} className="mt-5 space-y-3">
+            <input
+              required
+              placeholder="Group name"
+              value={form.name}
+              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 text-white"
+            />
+
+            <input
+              required
+              placeholder="Project title"
+              value={form.projectTitle}
+              onChange={(e) => setForm({ ...form, projectTitle: e.target.value })}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 text-white"
+            />
+
+            <textarea
+              placeholder="Project description"
+              value={form.abstract}
+              onChange={(e) => setForm({ ...form, abstract: e.target.value })}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 text-white"
+            />
+
+            <input
+              required
+              placeholder="Semester"
+              value={form.semester}
+              onChange={(e) => setForm({ ...form, semester: e.target.value })}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 text-white"
+            />
+
+            {createError && (
+              <p className="text-sm text-rose-300">{createError}</p>
+            )}
+            {createNotice && (
+              <p className="text-sm text-emerald-300">{createNotice}</p>
+            )}
+
+            <button
+              type="submit"
+              disabled={creating}
+              className="rounded-xl bg-sky-500 px-5 py-3 font-semibold text-slate-950 disabled:opacity-50"
+            >
+              {creating ? 'Creating...' : 'Create group'}
             </button>
           </form>
         </section>
-      ) : null}
+      )}
 
-      {group ? (
-        <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6"><div className="mb-5 flex items-center justify-between gap-3"><div><p className="text-xs uppercase tracking-[0.25em] text-sky-300">Team directory</p><h3 className="mt-2 text-2xl font-bold text-white">Group members</h3></div><span className="rounded-full border border-slate-700 px-3 py-1 text-xs text-slate-300">{members.length} total</span></div>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{members.map((member) => {const profile = member.profile; const memberIsLeader = member.user_id === group.leader_id; return <div key={member.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4"><div className="flex items-start gap-3"><div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-sky-500/10 text-sky-300"><UserRound className="h-5 w-5" /></div><div className="min-w-0"><p className="font-semibold text-white">{profile?.full_name || 'EduBridge member'}{member.user_id === user.id ? ' (You)' : ''}</p><p className="mt-1 text-xs text-slate-400">{profile?.department || 'Department not specified'}</p><div className="mt-2 flex flex-wrap gap-1.5">{memberIsLeader ? <span className="rounded-full bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-300">Leader</span> : null}{member.membership_role === 'guide' ? <span className="rounded-full bg-violet-500/10 px-2 py-1 text-[10px] text-violet-300">Faculty guide</span> : null}</div></div></div></div>;})}</div>
+      {(user.role === 'student' || user.role === 'faculty') && !group && (
+        <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
+          <h3 className="text-xl font-bold text-white">
+            Join an existing group
+          </h3>
+
+          <p className="mt-2 text-sm text-slate-400">
+            Enter the group invitation code shared by the group leader.
+          </p>
+
+          <form onSubmit={joinGroup} className="mt-5 flex flex-col gap-3 sm:flex-row">
+            <input
+              required
+              value={joinCode}
+              onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+              placeholder="Enter group code"
+              className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono uppercase text-white"
+            />
+
+            <button
+              type="submit"
+              disabled={joining || !joinCode.trim()}
+              className="rounded-xl bg-sky-500 px-5 py-3 font-semibold text-slate-950 disabled:opacity-50"
+            >
+              {joining ? 'Joining...' : 'Join group'}
+            </button>
+          </form>
+
+          {joinError && (
+            <p className="mt-3 text-sm text-rose-300">{joinError}</p>
+          )}
+          {joinNotice && (
+            <p className="mt-3 text-sm text-emerald-300">{joinNotice}</p>
+          )}
+        </section>
+      )}
+
+      {loading ? (
+        <p className="text-slate-400">Loading your group...</p>
+      ) : group ? (
+        <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <p className="text-xs uppercase tracking-widest text-sky-300">
+                Your group
+              </p>
+              <h3 className="mt-2 text-2xl font-bold text-white">
+                {group.name}
+              </h3>
+              <p className="mt-2 text-sm text-slate-400">
+                {group.project_title || 'Project'}
+              </p>
+            </div>
+
+            {group.join_code && (
+              <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-4">
+                <p className="text-xs text-sky-300">Group invitation code</p>
+                <p className="mt-1 font-mono text-xl font-bold tracking-widest text-white">
+                  {group.join_code}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(group.join_code);
+                  }}
+                  className="mt-2 text-xs text-sky-300 underline"
+                >
+                  Copy code
+                </button>
+              </div>
+            )}
+          </div>
+
+          {group.abstract && (
+            <p className="mt-4 text-sm text-slate-300">{group.abstract}</p>
+          )}
+
+          <div className="mt-6">
+            <h4 className="mb-4 font-semibold text-white">
+              Group members ({members.length})
+            </h4>
+
+            <div className="space-y-3">
+              {members.map((member: any) => (
+                <div
+                  key={member.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950 p-4"
+                >
+                  <div>
+                    <p className="font-medium text-white">
+                      {member.profile?.full_name || 'EduBridge member'}
+                    </p>
+                    <p className="text-sm text-slate-400">
+                      {member.profile?.email || ''}
+                    </p>
+                  </div>
+
+                  <span className="rounded-full bg-sky-500/10 px-3 py-1 text-xs capitalize text-sky-300">
+                    {member.membership_role}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void loadMyGroup()}
+            className="mt-6 rounded-xl border border-slate-700 px-4 py-2 text-sm text-white hover:border-sky-500"
+          >
+            Refresh group
+          </button>
         </section>
       ) : null}
     </div>
   );
 }
+
 
 function FacultyOverviewPage({ state }: { state: AppState }) {
   const faculty = state.users.filter((user) => user.role === 'faculty');
