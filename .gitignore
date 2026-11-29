@@ -46,3 +46,5 @@ __pycache__/
 backend/keys/
 keys/
 private_keys/
+
+supabase/.temp/
