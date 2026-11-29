@@ -36,6 +36,7 @@ import {
   BookMarked,
   BriefcaseBusiness,
   ClipboardList,
+  Copy,
   GanttChartSquare,
   Settings,
   Plus,
@@ -836,7 +837,7 @@ function RoleDashboard({ user, refresh }: { user: User; state: AppState; refresh
             .from('group_members')
             .select('group_id')
             .eq('user_id', user.id)
-            .eq('membership_role', 'faculty');
+            .eq('membership_role', 'guide');
           const groupIds = (guidedMemberships ?? []).map((r: any) => r.group_id);
           setAssignedGroups(groupIds.length);
 
@@ -1991,17 +1992,30 @@ function GroupsPage({ user }: { user: User; state: AppState; refresh: () => void
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState('');
   const [createNotice, setCreateNotice] = useState('');
+  const [joinCode, setJoinCode] = useState('');
+  const [joining, setJoining] = useState(false);
+  const [joinError, setJoinError] = useState('');
+  const [joinNotice, setJoinNotice] = useState('');
+  const [copyError, setCopyError] = useState('');
   const [form, setForm] = useState({ name: '', projectTitle: '', abstract: '', semester: '' });
 
   const loadMyGroup = async () => {
     setLoading(true);
     setError('');
     try {
+      if (user.role === 'admin') {
+        setGroup(null);
+        setMembers([]);
+        return;
+      }
+      const membershipRole = user.role === 'faculty' ? 'guide' : 'student';
       const { data: membership, error: membershipError } = await supabase
         .from('group_members')
         .select('group_id')
         .eq('user_id', user.id)
-        .eq('membership_role', 'student')
+        .eq('membership_role', membershipRole)
+        .order('created_at', { ascending: false })
+        .limit(1)
         .maybeSingle();
       if (membershipError) throw membershipError;
       if (!membership) {
@@ -2071,7 +2085,7 @@ function GroupsPage({ user }: { user: User; state: AppState; refresh: () => void
         throw new Error(`Account ID mismatch. Auth ID: ${authUserId}; profile ID: ${user.id}. Please log out and log in again.`);
       }
 
-      const { error: insertError } = await supabase
+      const { data: createdGroup, error: insertError } = await supabase
         .from('edi_groups')
         .insert({
           name: form.name.trim(),
@@ -2081,9 +2095,11 @@ function GroupsPage({ user }: { user: User; state: AppState; refresh: () => void
           status: 'active',
           created_by: authUserId,
           leader_id: authUserId,
-        });
+        })
+        .select('id, join_code')
+        .single();
       if (insertError) throw insertError;
-      setCreateNotice(`Group “${form.name.trim()}” created successfully. You are its leader.`);
+      setCreateNotice(`Group "${form.name.trim()}" created successfully. Share code ${createdGroup.join_code} with your faculty guide.`);
       setForm({ name: '', projectTitle: '', abstract: '', semester: '' });
       await loadMyGroup();
     } catch (createErr: any) {
@@ -2092,6 +2108,51 @@ function GroupsPage({ user }: { user: User; state: AppState; refresh: () => void
       setCreateError(detailedMessage ? String(detailedMessage) : 'Unable to create group. Check the browser console for details.');
     } finally {
       setCreating(false);
+    }
+  };
+
+  const joinGroup = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setJoinError('');
+    setJoinNotice('');
+    const normalizedCode = joinCode.trim().toUpperCase();
+    if (!normalizedCode) {
+      setJoinError('Enter the group code shared by your student team.');
+      return;
+    }
+
+    setJoining(true);
+    try {
+      const { data: authData, error: authError } = await supabase.auth.getUser();
+      if (authError) throw authError;
+      if (!authData.user || authData.user.id !== user.id) {
+        throw new Error('Your Supabase session does not match this account. Please log out and log in again.');
+      }
+
+      const { data, error: joinError } = await supabase.rpc('join_edi_group_with_code', {
+        p_code: normalizedCode,
+      });
+      if (joinError) throw joinError;
+      const joinedGroup = Array.isArray(data) ? data[0] : data;
+      setJoinCode('');
+      setJoinNotice(`You joined ${joinedGroup?.joined_group_name || 'the student group'} as its faculty guide.`);
+      await loadMyGroup();
+    } catch (joinErr: any) {
+      console.error('Join group error:', joinErr);
+      const detailedMessage = joinErr?.message || joinErr?.details || joinErr?.hint || joinErr?.error_description;
+      setJoinError(detailedMessage ? String(detailedMessage) : 'Unable to join this group. Check the browser console for details.');
+    } finally {
+      setJoining(false);
+    }
+  };
+
+  const copyJoinCode = async () => {
+    setCopyError('');
+    try {
+      await navigator.clipboard.writeText(group.join_code);
+    } catch (clipboardError) {
+      console.error('Could not copy group code:', clipboardError);
+      setCopyError('Clipboard access is unavailable. Select and copy the code manually.');
     }
   };
 
@@ -2106,7 +2167,7 @@ function GroupsPage({ user }: { user: User; state: AppState; refresh: () => void
           <div>
             <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Groups · Supabase connected</p>
             <h3 className="mt-2 text-2xl font-bold text-white">My academic team</h3>
-            <p className="mt-2 text-sm text-slate-400">Your group and membership are loaded from the database.</p>
+            <p className="mt-2 text-sm text-slate-400">{user.role === 'faculty' ? 'Join your students’ group with their invite code.' : 'Your group and membership are loaded from the database.'}</p>
           </div>
           <button type="button" onClick={() => void loadMyGroup()} disabled={loading} className="rounded-full border border-slate-700 px-4 py-2 text-sm text-slate-300 hover:border-sky-500 hover:text-sky-300 disabled:opacity-50">
             {loading ? 'Loading…' : 'Refresh'}
@@ -2120,7 +2181,7 @@ function GroupsPage({ user }: { user: User; state: AppState; refresh: () => void
           <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-8 text-center">
             <Users className="mx-auto h-10 w-10 text-sky-300" />
             <h4 className="mt-4 text-lg font-semibold text-white">You're not in a group yet</h4>
-            <p className="mt-2 text-sm text-slate-400">Create your team below or accept an invitation when you receive one.</p>
+            <p className="mt-2 text-sm text-slate-400">{user.role === 'faculty' ? 'Enter the code shared by your student team to connect to their group.' : 'Create your team below or accept an invitation when you receive one.'}</p>
           </div>
         ) : (
           <div className="grid gap-5 lg:grid-cols-[1.2fr_0.8fr]">
@@ -2128,6 +2189,19 @@ function GroupsPage({ user }: { user: User; state: AppState; refresh: () => void
               <div className="flex flex-wrap items-center justify-between gap-3"><span className="rounded-full bg-sky-500/10 px-3 py-1 text-xs uppercase tracking-[0.18em] text-sky-300">{group.status || 'Active'}</span><span className="rounded-full border border-slate-700 px-3 py-1 text-xs text-slate-300">{studentMembers.length}/6 students</span></div>
               <h4 className="mt-4 text-2xl font-bold text-white">{group.name}</h4><p className="mt-2 text-lg text-sky-200">{group.project_title || 'Project title not added yet'}</p><p className="mt-4 text-sm leading-6 text-slate-300">{group.abstract || 'Your group has not added a project abstract yet.'}</p>
               <div className="mt-5 flex flex-wrap gap-2 text-xs text-slate-400">{group.semester ? <span className="rounded-full border border-slate-700 px-3 py-1">Semester: {group.semester}</span> : null}{isLeader ? <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-emerald-300">You are the group leader</span> : null}</div>
+              {user.role === 'student' && isLeader ? (
+                <div className="mt-5 rounded-xl border border-sky-500/20 bg-slate-950/50 p-4">
+                  <p className="text-sm font-semibold text-white">Invite your faculty guide</p>
+                  <p className="mt-1 text-xs text-slate-400">Share this code with your teacher. They can enter it from their own faculty account.</p>
+                  <div className="mt-3 flex flex-wrap items-center gap-3">
+                    <code className="rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 font-mono text-lg tracking-[0.2em] text-sky-200">{group.join_code || 'Code unavailable'}</code>
+                    <button type="button" onClick={() => void copyJoinCode()} disabled={!group.join_code} className="inline-flex items-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-200 hover:border-sky-500 disabled:opacity-50">
+                      <Copy className="h-4 w-4" /> Copy code
+                    </button>
+                  </div>
+                  {copyError ? <p className="mt-2 text-xs text-rose-300">{copyError}</p> : null}
+                </div>
+              ) : null}
             </div>
             <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-5"><h4 className="font-semibold text-white">Team details</h4><div className="mt-4 space-y-3 text-sm">
               <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 px-3 py-3"><span className="text-slate-400">Group leader</span><span className="text-right font-medium text-white">{leader?.profile?.full_name || (isLeader ? user.fullName : 'Not found')}</span></div>
@@ -2149,6 +2223,23 @@ function GroupsPage({ user }: { user: User; state: AppState; refresh: () => void
             <div><label className="mb-2 block text-sm text-slate-300">Semester *</label><input value={form.semester} onChange={(e) => setForm({ ...form, semester: e.target.value })} placeholder="e.g. 2026-27 Semester 1" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-sky-500" /></div>
             <div className="md:col-span-2"><label className="mb-2 block text-sm text-slate-300">Project abstract (optional)</label><textarea value={form.abstract} onChange={(e) => setForm({ ...form, abstract: e.target.value })} rows={3} placeholder="Briefly describe your project idea…" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-sky-500" /></div>
             <div className="md:col-span-2"><button type="submit" disabled={creating} className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-5 py-3 font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-60"><Plus className="h-4 w-4" />{creating ? 'Creating group…' : 'Create group'}</button></div>
+          </form>
+        </section>
+      ) : null}
+
+      {user.role === 'faculty' ? (
+        <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
+          <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Connect to a student team</p>
+          <h3 className="mt-2 text-2xl font-bold text-white">Join a group with a code</h3>
+          <p className="mt-2 text-sm text-slate-400">Ask the group leader for their invite code. Joining links your faculty account to the same group and its members.</p>
+          {joinError ? <div role="alert" className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">{joinError}</div> : null}
+          {joinNotice ? <div role="status" className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-200">{joinNotice}</div> : null}
+          <form onSubmit={joinGroup} className="mt-5 flex flex-col gap-3 sm:flex-row">
+            <label className="sr-only" htmlFor="faculty-group-code">Student group invite code</label>
+            <input id="faculty-group-code" value={joinCode} onChange={(event) => setJoinCode(event.target.value)} autoCapitalize="characters" autoComplete="off" maxLength={32} placeholder="Enter group code" className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 font-mono uppercase tracking-wider text-white outline-none focus:border-sky-500" />
+            <button type="submit" disabled={joining || !joinCode.trim()} className="inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 px-5 py-3 font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-60">
+              <Users className="h-4 w-4" />{joining ? 'Joining group…' : 'Join group'}
+            </button>
           </form>
         </section>
       ) : null}

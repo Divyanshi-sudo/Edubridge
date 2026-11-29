@@ -10,6 +10,7 @@ EduBridge is a secure academic collaboration platform connecting students, facul
 - Faculty can publish or remove availability and approve or reject incoming meeting requests
 - Booking requests are restricted to published slots and checked for scheduling conflicts
 - Students can invite classmates to their group; invitees accept or decline from their own account
+- Student group leaders can share a database-backed invite code with faculty, who can join the same group from a separate device
 - Group membership is shared with the team's task board, where members can assign tasks to one another and coordinate project activities
 - Light interface palette using white, navy blue, and gold accents
 - Group, task, document, research, and conference management views
@@ -50,6 +51,10 @@ Copy `.env.example` and fill in the Supabase values if you later connect the app
 ```bash
 cp .env.example .env
 ```
+
+### Enable faculty group codes
+
+Apply [`supabase/migrations/20261129_teacher_group_join_codes.sql`](./supabase/migrations/20261129_teacher_group_join_codes.sql) to the same Supabase project configured in `.env` (for example, in the Supabase SQL Editor). It adds unique group invite codes and a faculty-only join function. After applying it, create a group as a student and share its code with a faculty member. The faculty member signs in to the same deployment, opens **Groups**, and enters the code. Both accounts then read the same group and membership records from Supabase.
 
 ## Architecture snapshot
 
