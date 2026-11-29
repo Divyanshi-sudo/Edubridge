@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import MessagesPage from './pages/MessagesPage';
 import { supabase } from './lib/supabase';
 import SummaryCard from './components/SummaryCard';
 import FeatureCard from './components/FeatureCard';
@@ -553,6 +554,7 @@ function DashboardShell({
         { label: 'Conferences', path: '/conferences', icon: Newspaper },
         { label: 'Tasks', path: '/tasks', icon: ClipboardList },
         { label: 'Meetings', path: '/meetings', icon: NotebookPen },
+        { label: 'Messages', path: '/messages', icon: MessageSquareText },
         { label: 'Notifications', path: '/notifications', icon: Bell },
         ];
     }
@@ -565,6 +567,7 @@ function DashboardShell({
             { label: 'Documents', path: '/documents', icon: FileText },
             { label: 'Research', path: '/research', icon: BookOpen },
             { label: 'Meetings', path: '/meetings', icon: NotebookPen },
+            { label: 'Messages', path: '/messages', icon: MessageSquareText },
             { label: 'Announcements', path: '/announcements', icon: MessageSquareText },
             { label: 'Notifications', path: '/notifications', icon: Bell },
         ];
@@ -733,6 +736,11 @@ function PageRouter({ user, state, refresh }: { user: User; state: AppState; ref
   }
   if (pathname === '/smart-timetable') {
   return <SmartTimetable userId={user.id} />;
+  }
+  if (pathname === '/messages') {
+  return user.role === 'student' || user.role === 'faculty'
+    ? <MessagesPage user={user} />
+    : <AccessDenied />;
   }
 
   return <NotFound />;
