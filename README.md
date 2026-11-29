@@ -60,6 +60,10 @@ Apply [`supabase/migrations/20261129_teacher_group_join_codes.sql`](./supabase/m
 
 Apply [`supabase/migrations/20261129170000_persist_shared_timetable_availability.sql`](./supabase/migrations/20261129170000_persist_shared_timetable_availability.sql) to the same Supabase project. Student and faculty PDF imports then save through `save_timetable_availability()` using the authenticated account ID, and connected group members can read each other's saved periods under row-level security.
 
+### Research submission tracking
+
+Apply [`supabase/migrations/20261129180000_research_submission_tracker.sql`](./supabase/migrations/20261129180000_research_submission_tracker.sql) to create private per-user conference submissions, paper version history, and PDF storage.
+
 ## Architecture snapshot
 
 - Frontend: React + TypeScript + Vite + Tailwind

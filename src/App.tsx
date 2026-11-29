@@ -8,6 +8,7 @@ import { extractPDFData } from './lib/pdfExtractor';
 import { parseTimetableItems } from './lib/timetableParser';
 import { loadTimetableAvailability, saveTimetableAvailability } from './lib/timetableAvailability';
 import SmartTimetable from './pages/SmartTimetable';
+import ResearchPage from './pages/ResearchPage';
 import {
   BrowserRouter,
   Link,
@@ -703,7 +704,7 @@ function PageRouter({ user, state, refresh }: { user: User; state: AppState; ref
     return <DocumentsPage user={user} state={state} refresh={refresh} />;
   }
   if (pathname === '/research') {
-    return <ResearchPage user={user} state={state} />;
+    return <ResearchPage user={user} />;
   }
   if (pathname === '/conferences') {
     return <ConferencePage state={state} />;
@@ -1903,40 +1904,6 @@ function DocumentsPage({ user }: { user: User; state: AppState; refresh: () => v
   );
 }
 
-
-function ResearchPage({ user, state }: { user: User; state: AppState }) {
-  return (
-    <div className="space-y-8">
-      <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
-        <div className="mb-5 flex items-center justify-between">
-          <div>
-            <p className="text-xs uppercase tracking-[0.25em] text-sky-300">Research workspace</p>
-            <h3 className="mt-2 text-2xl font-bold text-white">Literature review manager</h3>
-          </div>
-          <button className="inline-flex items-center gap-2 rounded-full border border-slate-700 px-3 py-1.5 text-sm text-slate-200 hover:border-sky-500"><Search className="h-4 w-4" /> Search sources</button>
-        </div>
-
-        <div className="grid gap-4 md:grid-cols-2">
-          {state.papers.map((paper) => (
-            <div key={paper.id} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
-              <div className="flex items-center justify-between gap-3">
-                <p className="font-semibold text-white">{paper.title}</p>
-                <span className="rounded-full bg-sky-500/10 px-2 py-1 text-[10px] uppercase tracking-[0.2em] text-sky-300">{paper.status}</span>
-              </div>
-              <p className="mt-3 text-sm text-slate-400">{paper.authors} · {paper.venue} ({paper.year})</p>
-              <p className="mt-2 text-sm text-slate-300">Relevance: {paper.relevance}%</p>
-              <p className="mt-3 text-sm text-slate-300">{paper.notes}</p>
-              <div className="mt-4 flex items-center justify-between text-xs text-slate-400">
-                <span>DOI {paper.doi}</span>
-                <span>{paper.topic}</span>
-              </div>
-            </div>
-          ))}
-        </div>
-      </section>
-    </div>
-  );
-}
 
 function ConferencePage({ state }: { state: AppState }) {
   return (
