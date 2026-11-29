@@ -173,8 +173,7 @@ function App() {
       } },
     });
     if (error) throw error;
-    // If email confirmation is enabled, registration succeeds without a session.
-    if (!data.session || !data.user) return null;
+    if (!data.user) return null;
     const profileUser = await loadAuthenticatedUser(data.user.id);
     setState(loadState());
     return profileUser;
@@ -430,7 +429,6 @@ function AuthPage({
           ...(portal === 'student' ? { year: form.year, prn: form.prn } : {}),
         });
         if (user) navigate('/dashboard');
-        else setMessage('Account created successfully! Check your college email to confirm your address, then sign in.');
       }
     } catch (authError) {
       setError(authError instanceof Error ? authError.message : 'Something went wrong. Please try again.');
@@ -462,11 +460,13 @@ function AuthPage({
         </div>
 
         <form onSubmit={submit} className="space-y-4">
+          <>
           {mode === 'register' && <div className="animate-in fade-in slide-in-from-right-3 duration-300"><label className="mb-2 block text-sm text-slate-300">Full name</label><input required value={form.fullName} onChange={e => setForm({ ...form, fullName: e.target.value })} placeholder="Your full name" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-sky-500" /></div>}
           <div><label className="mb-2 block text-sm text-slate-300">{isStudent ? 'College email' : 'Official college email'}</label><input required type="email" value={form.email} onChange={e => setForm({ ...form, email: e.target.value })} placeholder="name@college.edu" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-sky-500" /></div>
           {mode === 'register' && <div className="animate-in fade-in slide-in-from-right-3 duration-300"><label className="mb-2 block text-sm text-slate-300">Department</label><input required value={form.department} onChange={e => setForm({ ...form, department: e.target.value })} placeholder="e.g. Computer Science" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-sky-500" /></div>}
           {mode === 'register' && isStudent && <div className="grid grid-cols-2 gap-4 animate-in fade-in slide-in-from-right-3 duration-300"><div><label className="mb-2 block text-sm text-slate-300">Year</label><select value={form.year} onChange={e => setForm({ ...form, year: e.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white"><option>First Year</option><option>Second Year</option><option>Third Year</option><option>Fourth Year</option></select></div><div><label className="mb-2 block text-sm text-slate-300">PRN</label><input required value={form.prn} onChange={e => setForm({ ...form, prn: e.target.value })} placeholder="Your PRN" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-sky-500" /></div></div>}
           <div><label className="mb-2 block text-sm text-slate-300">Password</label><input required type="password" minLength={6} value={form.password} onChange={e => setForm({ ...form, password: e.target.value })} placeholder="At least 6 characters" className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-sky-500" /></div>
+          </>
           {error && <p role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">{error}</p>}
           {message && <p role="status" className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-200">{message}</p>}
           <button type="submit" disabled={submitting || authLoading} className="w-full rounded-xl bg-sky-500 px-4 py-3 font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-60">{submitting ? (mode === 'login' ? 'Signing in…' : 'Creating account…') : (mode === 'login' ? 'Sign in' : 'Create account')}</button>
@@ -577,11 +577,14 @@ function DashboardShell({
       )
       .subscribe();
 
+    window.addEventListener('edubridge-notifications-updated', loadUnreadNotifications);
+
     return () => {
       active = false;
+      window.removeEventListener('edubridge-notifications-updated', loadUnreadNotifications);
       void supabase.removeChannel(channel);
     };
-  }, [user.id]);
+  }, [user.id, pathname]);
 
 
     const navItems = useMemo(() => {
@@ -1837,10 +1840,12 @@ function NotificationsPage({ user }: { user: User; state: AppState }) {
 
       if (updateError) {
         console.error('Could not mark notifications as read:', updateError.message);
+        setError(`Could not mark notifications as read: ${updateError.message}`);
       } else {
         setNotifications((current) =>
           current.map((item) => unreadIds.includes(item.id) ? { ...item, is_read: true } : item)
         );
+        window.dispatchEvent(new Event('edubridge-notifications-updated'));
       }
     }
   };
@@ -1959,6 +1964,7 @@ function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; ref
       const groupIds = (memberships ?? []).map((row: any) => row.group_id);
       if (!groupIds.length) {
         setGroups([]);
+        setSelectedGroupIds([]);
         return;
       }
 
@@ -1972,7 +1978,9 @@ function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; ref
         return;
       }
 
-      setGroups(groupRows ?? []);
+      const availableGroups = groupRows ?? [];
+      setGroups(availableGroups);
+      setSelectedGroupIds(availableGroups.map((group: any) => group.id));
     };
 
     void fetchGroups();
@@ -2041,7 +2049,7 @@ function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; ref
     if (!body.trim()) return;
 
     if (user.role === 'faculty' && selectedGroupIds.length === 0) {
-      setPostError('Please select at least one group for this announcement.');
+      setPostError('Select at least one group for this announcement.');
       return;
     }
 
@@ -2077,6 +2085,13 @@ function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; ref
               `The announcement was created, but its group targeting failed: ${targetErr.message}`
             );
           }
+
+          const { error: notifyError } = await supabase.rpc('notify_announcement_groups', {
+            p_announcement_id: announcement.id,
+          });
+          if (notifyError) {
+            throw new Error(`The announcement was created, but group notifications failed: ${notifyError.message}`);
+          }
         }
       } else {
         createAnnouncement(body.trim());
@@ -2084,7 +2099,6 @@ function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; ref
       }
 
       setBody('');
-      setSelectedGroupIds([]);
       await fetchAnnouncements();
     } catch (err: any) {
       setPostError(err.message ?? 'Failed to publish.');
@@ -2157,7 +2171,7 @@ function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; ref
             {user.role === 'faculty' && (
               <div className="rounded-xl border border-slate-700 bg-slate-950/60 p-4">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-                  <p className="font-medium text-white">Send to groups</p>
+                  <p className="font-medium text-white">Choose groups to notify</p>
                   <button
                     type="button"
                     onClick={() => setSelectedGroupIds(
@@ -2195,6 +2209,7 @@ function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; ref
                         {group.name}
                       </label>
                     ))}
+                    <p className="pt-2 text-xs text-slate-400">Members of selected groups will receive an in-app notification.</p>
                   </div>
                 )}
               </div>
@@ -2212,6 +2227,8 @@ function AnnouncementsPage({ user, refresh }: { user: User; state: AppState; ref
 function GroupsPage({ user }: { user: User; state: AppState; refresh: () => void }) {
   const [loading, setLoading] = useState(true);
   const [group, setGroup] = useState<any>(null);
+  const [facultyGroups, setFacultyGroups] = useState<any[]>([]);
+  const [selectedGroupId, setSelectedGroupId] = useState('');
   const [members, setMembers] = useState<any[]>([]);
   const [error, setError] = useState('');
   const [creating, setCreating] = useState(false);
@@ -2224,37 +2241,51 @@ function GroupsPage({ user }: { user: User; state: AppState; refresh: () => void
   const [copyError, setCopyError] = useState('');
   const [form, setForm] = useState({ name: '', projectTitle: '', abstract: '', semester: '' });
 
-  const loadMyGroup = async () => {
+  const loadMyGroup = async (preferredGroupId?: string) => {
     setLoading(true);
     setError('');
     try {
       if (user.role === 'admin') {
         setGroup(null);
+        setFacultyGroups([]);
         setMembers([]);
         return;
       }
       const membershipRole = user.role === 'faculty' ? 'guide' : 'student';
-      const { data: membership, error: membershipError } = await supabase
+      const { data: memberships, error: membershipError } = await supabase
         .from('group_members')
         .select('group_id')
         .eq('user_id', user.id)
         .eq('membership_role', membershipRole)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
+        .order('created_at', { ascending: false });
       if (membershipError) throw membershipError;
-      if (!membership) {
+      const groupIds = [...new Set((memberships ?? []).map((membership: any) => membership.group_id))];
+      if (!groupIds.length) {
         setGroup(null);
+        setFacultyGroups([]);
+        setSelectedGroupId('');
         setMembers([]);
         return;
       }
 
-      const { data: groupData, error: groupError } = await supabase
+      const { data: groupRows, error: groupError } = await supabase
         .from('edi_groups')
         .select('*')
-        .eq('id', membership.group_id)
-        .single();
+        .in('id', groupIds)
+        .order('created_at', { ascending: false });
       if (groupError) throw groupError;
+      const availableGroups = groupRows ?? [];
+      setFacultyGroups(user.role === 'faculty' ? availableGroups : []);
+      const groupData = availableGroups.find((item: any) => item.id === preferredGroupId)
+        ?? availableGroups.find((item: any) => item.id === selectedGroupId)
+        ?? availableGroups[0];
+      if (!groupData) {
+        setGroup(null);
+        setMembers([]);
+        setSelectedGroupId('');
+        return;
+      }
+      setSelectedGroupId(groupData.id);
 
       const { data: memberRows, error: membersError } = await supabase
         .from('group_members')
@@ -2400,7 +2431,7 @@ const joinGroup = async (event: React.FormEvent) => {
         : `You successfully joined ${joinedGroup?.joined_group_name || 'the group'} as its faculty guide!`
     );
 
-    await loadMyGroup();
+    await loadMyGroup(joinedGroup?.joined_group_id);
   } catch (joinErr: any) {
     console.error('Join group error:', joinErr);
 
@@ -2481,7 +2512,7 @@ const joinGroup = async (event: React.FormEvent) => {
         </section>
       )}
 
-      {(user.role === 'student' || user.role === 'faculty') && !group && (
+      {(user.role === 'student' && !group || user.role === 'faculty') && (
         <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
           <h3 className="text-xl font-bold text-white">
             Join an existing group
@@ -2515,6 +2546,21 @@ const joinGroup = async (event: React.FormEvent) => {
           {joinNotice && (
             <p className="mt-3 text-sm text-emerald-300">{joinNotice}</p>
           )}
+        </section>
+      )}
+
+      {user.role === 'faculty' && facultyGroups.length > 0 && (
+        <section className="rounded-3xl border border-slate-800 bg-slate-900/80 p-6">
+          <h3 className="text-xl font-bold text-white">Your guided groups</h3>
+          <p className="mt-1 text-sm text-slate-400">Join and manage more than one project group.</p>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+            {facultyGroups.map((facultyGroup) => (
+              <button key={facultyGroup.id} type="button" onClick={() => void loadMyGroup(facultyGroup.id)} className={`rounded-xl border p-4 text-left ${selectedGroupId === facultyGroup.id ? 'border-sky-400 bg-sky-500/10' : 'border-slate-700 hover:border-sky-500/60'}`}>
+                <p className="font-semibold text-white">{facultyGroup.name}</p>
+                <p className="mt-1 text-sm text-slate-400">{facultyGroup.project_title || 'Project'}</p>
+              </button>
+            ))}
+          </div>
         </section>
       )}
 
